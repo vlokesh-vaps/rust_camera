@@ -1,0 +1,39 @@
+# MediaMTX Configuration for RTSP Camera Management System
+logLevel: info
+logDestinations: [stdout]
+
+# REST API for dynamic path management and stream metrics
+api: true
+apiAddress: 127.0.0.1:9997
+
+# RTSP Server for local loopback
+rtsp: true
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+
+# WebRTC Server for live sub-second browser streaming via WHEP
+webrtc: true
+webrtcAddress: :8889
+webrtcEncryption: false
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: true
+webrtcHandshakeTimeout: 10s
+webrtcAllowOrigins: ["*"]
+
+# Disable unused protocols to conserve memory and file descriptors
+hls: false
+rtmp: false
+srt: false
+
+# Paths configuration
+paths:
+  # On-demand H.264 SD fallback transcoder for HEVC/H.265 cameras:
+  # Reads from local MediaMTX RTSP loopback without extra connections to physical cameras.
+  # H.264 cameras use zero-copy passthrough directly on cam_<id>_main / cam_<id>_sub.
+  ~^cam_([a-zA-Z0-9_\-]+)_h264$:
+    runOnDemand: ffmpeg -hide_banner -loglevel error -fflags nobuffer -flags low_delay -rtsp_transport tcp -i rtsp://127.0.0.1:8554/cam_${G1}_main -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -g 15 -keyint_min 15 -sc_threshold 0 -b:v 600k -maxrate 800k -bufsize 800k -r 15 -vf scale=-2:480 -an -f rtsp rtsp://127.0.0.1:8554/cam_${G1}_h264
+    runOnDemandRestart: true
+    runOnDemandStartTimeout: 10s
+    runOnDemandCloseAfter: 60s
+
+  all_others:

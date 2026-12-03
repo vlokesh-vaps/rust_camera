@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RTSP VMS",
+  "version": "0.1.0",
+  "identifier": "com.rtspvms.desktop",
+  "build": {
+    "beforeBuildCommand": "npm --prefix frontend run build",
+    "frontendDist": "../frontend/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../bin/mediamtx.exe": "bin/mediamtx.exe",
+      "../bin/ffmpeg.exe": "bin/ffmpeg.exe",
+      "../config/mediamtx.yml": "config/mediamtx.yml"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

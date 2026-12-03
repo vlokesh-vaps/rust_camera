@@ -1,0 +1,7 @@
+Camera Name*,IP Address*,RTSP Port,RTSP Stream URL*,Username,Password,Transport Protocol,Main Stream URL,Sub Stream URL,Group Name,Location,Description,Enabled
+CAM-111,172.16.15.111,554,rtsp://172.16.15.111:554/1/1,admin,VapsCCTV@2024,tcp,rtsp://172.16.15.111:554/1/1,,Ground Floor,Reception,Reception Main Entrance Dome,TRUE
+CAM-112,172.16.15.112,554,rtsp://172.16.15.112:554/MediaInput/h264,admin,VapsCCTV@2024,tcp,rtsp://172.16.15.112:554/MediaInput/h264,,Ground Floor,Corridor East,Corridor Near Lift,TRUE
+CAM-114,172.16.15.114,554,rtsp://172.16.15.114:554/MediaInput/h264,admin,admin,tcp,rtsp://172.16.15.114:554/MediaInput/h264,,Ground Floor,Corridor West,Corridor West Wing,TRUE
+CAM-120,172.16.15.120,554,rtsp://172.16.15.120:554/1/1,user1,Admin123,tcp,rtsp://172.16.15.120:554/1/1,,First Floor,Office Hall,Office Open Workstations,TRUE
+CAM-150,172.16.15.150,554,rtsp://172.16.15.150:554/1/1,admin,admin,tcp,rtsp://172.16.15.150:554/1/1,,Second Floor,Server Room,Server Rack View,TRUE
+CAM-162,172.16.15.162,554,rtsp://172.16.15.162:554/MediaInput/h264,admin,admin,tcp,rtsp://172.16.15.162:554/MediaInput/h264,,Outdoor,Parking Lot,Rear Gate Vehicle Entry,TRUE

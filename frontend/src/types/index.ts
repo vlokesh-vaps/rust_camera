@@ -1,0 +1,227 @@
+// Camera types
+
+export type ConnectionStatus = 
+  | 'disconnected' 
+  | 'connecting' 
+  | 'connected' 
+  | 'reconnecting' 
+  | 'failed' 
+  | 'disabled';
+
+export type StreamStatus = 
+  | 'stopped' 
+  | 'starting' 
+  | 'streaming' 
+  | 'error' 
+  | 'buffering';
+
+export interface CameraStatusInfo {
+  connection_status: ConnectionStatus;
+  stream_status: StreamStatus;
+  last_connected_at: string | null;
+  last_error: string | null;
+  reconnect_count: number;
+  updated_at: string;
+}
+
+export interface Camera {
+  id: string;
+  name: string;
+  ip_address: string;
+  rtsp_port: number;
+  rtsp_url: string;
+  username: string | null;
+  has_password: boolean;
+  group_id: string | null;
+  group_name: string | null;
+  transport_protocol: 'tcp' | 'udp';
+  main_stream_url: string | null;
+  sub_stream_url: string | null;
+  location: string | null;
+  description: string | null;
+  enabled: boolean;
+  status: CameraStatusInfo | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCameraRequest {
+  name: string;
+  ip_address: string;
+  rtsp_port?: number;
+  rtsp_url: string;
+  username?: string;
+  password?: string;
+  group_id?: string;
+  transport_protocol?: 'tcp' | 'udp';
+  main_stream_url?: string;
+  sub_stream_url?: string;
+  location?: string;
+  description?: string;
+  enabled?: boolean;
+}
+
+export interface UpdateCameraRequest extends Partial<CreateCameraRequest> {}
+
+export interface TestConnectionRequest {
+  rtsp_url: string;
+  username?: string;
+  password?: string;
+  transport?: string;
+  timeout?: number;
+}
+
+export interface BulkCameraInput {
+  name: string;
+  ip_address: string;
+  rtsp_port?: number;
+  rtsp_url: string;
+  username?: string;
+  password?: string;
+  transport_protocol?: 'tcp' | 'udp';
+  main_stream_url?: string;
+  sub_stream_url?: string;
+  group_name?: string;
+  location?: string;
+  description?: string;
+  enabled?: boolean;
+}
+
+export interface BulkImportRequest {
+  cameras: BulkCameraInput[];
+  overwrite_existing?: boolean;
+}
+
+export interface BulkRowError {
+  row: number;
+  name: string;
+  error: string;
+}
+
+export interface BulkImportResult {
+  total: number;
+  imported: number;
+  updated: number;
+  skipped: number;
+  errors: BulkRowError[];
+  imported_camera_ids: string[];
+}
+
+export interface TestConnectionResult {
+  success: boolean;
+  latency_ms: number | null;
+  error: string | null;
+  stream_info: {
+    codec: string | null;
+    resolution: string | null;
+    frame_rate: number | null;
+    authenticated: boolean;
+  } | null;
+}
+
+export interface CameraGroup {
+  id: string;
+  group_name: string;
+  description: string | null;
+  color: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateGroupRequest {
+  group_name: string;
+  description?: string;
+  color?: string;
+}
+
+export interface UpdateGroupRequest {
+  group_name?: string;
+  description?: string;
+  color?: string;
+}
+
+export interface StreamInfo {
+  camera_id: string;
+  camera_name: string;
+  stream_status: StreamStatus;
+  connection_status: ConnectionStatus;
+  is_active: boolean;
+  frame_rate: number | null;
+  bitrate_kbps: number | null;
+  resolution: string | null;
+  codec: string | null;
+  uptime_seconds: number | null;
+  dropped_frames: number | null;
+}
+
+export interface DashboardStats {
+  total_cameras: number;
+  online_cameras: number;
+  offline_cameras: number;
+  connecting_cameras: number;
+  error_cameras: number;
+  disabled_cameras: number;
+  active_streams: number;
+  total_groups: number;
+}
+
+export interface SystemHealth {
+  status: string;
+  uptime_seconds: number;
+  database_ok: boolean;
+  version: string;
+}
+
+export interface SystemResources {
+  cpu_usage_percent: number;
+  memory_total_mb: number;
+  memory_used_mb: number;
+  memory_usage_percent: number;
+  network_rx_bytes: number;
+  network_tx_bytes: number;
+  active_streams: number;
+  total_cameras: number;
+}
+
+export interface ApiResponse<T> {
+  success: boolean;
+  data?: T;
+  error?: string;
+  message?: string;
+}
+
+// Grid layout
+export type GridSize = 1 | 4 | 9 | 16 | 25 | 32 | 36 | 64 | 80 | 128;
+
+export interface GridPosition {
+  slot: number;
+  camera_id: string | null;
+}
+
+export interface GridLayout {
+  id: string;
+  name: string;
+  grid_size: GridSize;
+  camera_positions: GridPosition[];
+  is_default: boolean;
+}
+
+// WebSocket message types
+export type WsMessage =
+  | {
+      type: 'CameraStatusUpdate';
+      payload: {
+        camera_id: string;
+        status: ConnectionStatus;
+        stream_status: StreamStatus;
+        error: string | null;
+      };
+    }
+  | { type: 'DashboardStats'; payload: DashboardStats }
+  | { type: 'SystemResources'; payload: SystemResources }
+  | { type: 'CameraAdded'; payload: { camera_id: string } }
+  | { type: 'CameraRemoved'; payload: { camera_id: string } }
+  | { type: 'StreamStarted'; payload: { camera_id: string } }
+  | { type: 'StreamStopped'; payload: { camera_id: string } }
+  | { type: 'Ping' }
+  | { type: 'Pong' };
