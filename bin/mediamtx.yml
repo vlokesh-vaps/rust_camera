@@ -27,13 +27,21 @@ srt: false
 
 # Paths configuration
 paths:
-  # On-demand H.264 SD fallback transcoder for HEVC/H.265 cameras:
+  # On-demand H.264 SD fallback transcoder for HEVC/H.265 substreams (grid target: 640x360, 15fps, 384-512kbps):
+  # Reads from local MediaMTX RTSP loopback without extra connections to physical cameras.
+  ~^cam_([a-zA-Z0-9_\-]+)_sub_h264$:
+    runOnDemand: ffmpeg -hide_banner -loglevel error -fflags nobuffer -flags low_delay -rtsp_transport tcp -i rtsp://127.0.0.1:8554/cam_${G1}_sub -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -g 15 -keyint_min 15 -sc_threshold 0 -b:v 450k -maxrate 512k -bufsize 512k -r 15 -vf "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2" -an -f rtsp rtsp://127.0.0.1:8554/cam_${G1}_sub_h264
+    runOnDemandRestart: true
+    runOnDemandStartTimeout: 10s
+    runOnDemandCloseAfter: 30s
+
+  # On-demand H.264 fallback transcoder for HEVC/H.265 main/single-stream cameras:
   # Reads from local MediaMTX RTSP loopback without extra connections to physical cameras.
   # H.264 cameras use zero-copy passthrough directly on cam_<id>_main / cam_<id>_sub.
   ~^cam_([a-zA-Z0-9_\-]+)_h264$:
     runOnDemand: ffmpeg -hide_banner -loglevel error -fflags nobuffer -flags low_delay -rtsp_transport tcp -i rtsp://127.0.0.1:8554/cam_${G1}_main -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -g 15 -keyint_min 15 -sc_threshold 0 -b:v 600k -maxrate 800k -bufsize 800k -r 15 -vf scale=-2:480 -an -f rtsp rtsp://127.0.0.1:8554/cam_${G1}_h264
     runOnDemandRestart: true
     runOnDemandStartTimeout: 10s
-    runOnDemandCloseAfter: 15s
+    runOnDemandCloseAfter: 30s
 
   all_others:

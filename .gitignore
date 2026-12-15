@@ -101,3 +101,20 @@ logs/
 ehthumbs.db
 Thumbs.db
 [Dd]esktop.ini
+# Large binaries
+bin/ffmpeg.exe
+bin/mediamtx.exe
+dist.zip
+
+# Build files
+target/
+dist/
+
+bin/ffmpeg.exe
+bin/mediamtx.exe
+dist.zip
+
+bin/ffmpeg.exe
+bin/mediamtx.exe
+dist.zip
+cameras_backup.xlsx

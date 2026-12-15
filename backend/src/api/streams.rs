@@ -8,7 +8,8 @@ use axum::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_stream::wrappers::ReceiverStream;
@@ -26,8 +27,10 @@ pub struct WhepQuery {
 pub fn stream_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_streams_handler))
+        .route("/diagnostics", get(streams_diagnostics_handler))
         .route("/:camera_id/start", post(start_stream_handler))
         .route("/:camera_id/stop", post(stop_stream_handler))
+        .route("/:camera_id/reconnect", post(reconnect_stream_handler))
         .route("/:camera_id/status", get(stream_status_handler))
         .route("/:camera_id/live", get(live_stream_handler))
         .route("/:camera_id/feed", get(live_stream_handler))
@@ -35,6 +38,241 @@ pub fn stream_routes() -> Router<Arc<AppState>> {
         // WebRTC Live Distribution (WHEP Protocol)
         .route("/:camera_id/whep", post(whep_offer_handler))
         .route("/:camera_id/whep/:session_id", patch(whep_patch_handler).delete(whep_delete_handler))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CameraStreamDiagnostic {
+    pub camera_id: String,
+    pub camera_name: String,
+    pub is_ready: bool,
+    pub main_ready: bool,
+    pub sub_ready: bool,
+    pub main_error: Option<String>,
+    pub sub_error: Option<String>,
+    pub has_sub_stream: bool,
+    pub main_source_active: bool,
+    pub sub_source_active: bool,
+    pub main_codec: Option<String>,
+    pub sub_codec: Option<String>,
+    pub main_resolution: Option<String>,
+    pub sub_resolution: Option<String>,
+    pub main_fps: Option<f64>,
+    pub sub_fps: Option<f64>,
+    pub main_bitrate_kbps: u64,
+    pub sub_bitrate_kbps: u64,
+    pub substream_target_ok: Option<bool>,
+    pub substream_validation_note: Option<String>,
+    pub active_readers: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StreamsDiagnosticsResponse {
+    pub cpu_usage_percent: f32,
+    pub memory_total_mb: u64,
+    pub memory_used_mb: u64,
+    pub memory_usage_percent: f32,
+    pub active_workers: usize,
+    pub active_streaming_cameras: usize,
+    pub active_rtsp_sources: usize,
+    pub main_rtsp_sources: usize,
+    pub sub_rtsp_sources: usize,
+    pub transcode_sources: usize,
+    pub active_rtsp_sessions: usize,
+    pub active_webrtc_sessions: usize,
+    pub active_ffmpeg_processes: usize,
+    pub h265_camera_count: usize,
+    pub h264_camera_count: usize,
+    pub substream_compliant_count: usize,
+    pub cameras: Vec<CameraStreamDiagnostic>,
+}
+
+async fn streams_diagnostics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (cpu_usage, total_memory, used_memory, mem_pct, active_ffmpeg_processes) =
+        tokio::task::spawn_blocking(|| {
+            let mut sys = System::new_with_specifics(
+                RefreshKind::new()
+                    .with_cpu(CpuRefreshKind::everything())
+                    .with_memory(MemoryRefreshKind::everything()),
+            );
+            std::thread::sleep(Duration::from_millis(60));
+            sys.refresh_cpu();
+            sys.refresh_memory();
+
+            let total_memory = sys.total_memory() / 1024 / 1024;
+            let used_memory = sys.used_memory() / 1024 / 1024;
+            let mem_pct = if total_memory > 0 {
+                (used_memory as f32 / total_memory as f32) * 100.0
+            } else {
+                0.0
+            };
+            let cpu_usage = sys.global_cpu_info().cpu_usage();
+
+            // Fast targeted lookup for ffmpeg.exe without scanning all OS processes via sysinfo
+            #[cfg(windows)]
+            let ffmpeg_count = {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                std::process::Command::new("tasklist")
+                    .args(["/FI", "IMAGENAME eq ffmpeg.exe", "/FO", "CSV", "/NH"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .map(|out| {
+                        String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .filter(|ln| ln.to_ascii_lowercase().contains("ffmpeg.exe"))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            #[cfg(not(windows))]
+            let ffmpeg_count = 0usize;
+
+            (cpu_usage, total_memory, used_memory, mem_pct, ffmpeg_count)
+        })
+        .await
+        .unwrap_or((0.0, 0, 0, 0.0, 0));
+
+    let mtx = state.camera_manager.mediamtx();
+    let cached_paths = state.camera_manager.list_cached_paths();
+    let paths = if cached_paths.is_empty() {
+        tokio::time::timeout(Duration::from_millis(1500), mtx.list_paths())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default()
+    } else {
+        cached_paths
+    };
+
+    let mut main_rtsp_sources = 0usize;
+    let mut sub_rtsp_sources = 0usize;
+    let mut transcode_sources = 0usize;
+    let mut path_webrtc_readers = 0usize;
+    let mut path_rtsp_readers = 0usize;
+
+    for p in &paths {
+        let active = p.source_active || p.ready;
+        if active {
+            if p.name.ends_with("_sub_h264") || p.name.ends_with("_h264") {
+                transcode_sources += 1;
+            } else if p.name.ends_with("_sub") {
+                sub_rtsp_sources += 1;
+            } else if p.name.ends_with("_main") {
+                main_rtsp_sources += 1;
+            }
+        }
+        path_webrtc_readers += p.webrtc_readers;
+        path_rtsp_readers += p.rtsp_readers;
+    }
+
+    let (webrtc_opt, rtsp_opt) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(1200), mtx.count_webrtc_sessions()),
+        tokio::time::timeout(Duration::from_millis(1200), mtx.count_rtsp_sessions()),
+    );
+    let active_webrtc_sessions = webrtc_opt.ok().flatten().unwrap_or(path_webrtc_readers);
+    let active_rtsp_sessions = rtsp_opt.ok().flatten().unwrap_or(path_rtsp_readers);
+
+    let db_cameras = list_cameras(&state.pool).await.unwrap_or_default();
+    let metrics_map: std::collections::HashMap<String, crate::camera::CameraRuntimeMetrics> = state
+        .camera_manager
+        .list_camera_metrics()
+        .into_iter()
+        .map(|m| (m.camera_id.clone(), m))
+        .collect();
+
+    let mut h265_camera_count = 0usize;
+    let mut h264_camera_count = 0usize;
+    let mut substream_compliant_count = 0usize;
+    let mut cameras_diag = Vec::with_capacity(db_cameras.len());
+
+    for cam in db_cameras {
+        if let Some(m) = metrics_map.get(&cam.id) {
+            let is_h265 = m
+                .sub_codec
+                .as_deref()
+                .or(m.main_codec.as_deref())
+                .map(|c| c.contains("H.265") || c.contains("HEVC"))
+                .unwrap_or(false);
+            if is_h265 {
+                h265_camera_count += 1;
+            } else if m.is_ready {
+                h264_camera_count += 1;
+            }
+            if m.substream_target_ok == Some(true) {
+                substream_compliant_count += 1;
+            }
+            cameras_diag.push(CameraStreamDiagnostic {
+                camera_id: cam.id,
+                camera_name: cam.name,
+                is_ready: m.is_ready,
+                main_ready: m.main_ready,
+                sub_ready: m.sub_ready,
+                main_error: m.main_error.clone(),
+                sub_error: m.sub_error.clone(),
+                has_sub_stream: m.has_sub_stream,
+                main_source_active: m.main_source_active,
+                sub_source_active: m.sub_source_active,
+                main_codec: m.main_codec.clone(),
+                sub_codec: m.sub_codec.clone(),
+                main_resolution: m.main_resolution.clone(),
+                sub_resolution: m.sub_resolution.clone(),
+                main_fps: m.main_fps,
+                sub_fps: m.sub_fps,
+                main_bitrate_kbps: m.main_bitrate_kbps,
+                sub_bitrate_kbps: m.sub_bitrate_kbps,
+                substream_target_ok: m.substream_target_ok,
+                substream_validation_note: m.substream_validation_note.clone(),
+                active_readers: m.active_readers,
+            });
+        } else {
+            cameras_diag.push(CameraStreamDiagnostic {
+                camera_id: cam.id,
+                camera_name: cam.name,
+                is_ready: false,
+                main_ready: false,
+                sub_ready: false,
+                main_error: None,
+                sub_error: None,
+                has_sub_stream: cam.sub_stream_url.as_ref().is_some_and(|s| !s.is_empty() && Some(s) != cam.main_stream_url.as_ref()),
+                main_source_active: false,
+                sub_source_active: false,
+                main_codec: None,
+                sub_codec: None,
+                main_resolution: None,
+                sub_resolution: None,
+                main_fps: None,
+                sub_fps: None,
+                main_bitrate_kbps: 0,
+                sub_bitrate_kbps: 0,
+                substream_target_ok: None,
+                substream_validation_note: None,
+                active_readers: 0,
+            });
+        }
+    }
+
+    let payload = StreamsDiagnosticsResponse {
+        cpu_usage_percent: cpu_usage,
+        memory_total_mb: total_memory,
+        memory_used_mb: used_memory,
+        memory_usage_percent: mem_pct,
+        active_workers: state.camera_manager.active_worker_count(),
+        active_streaming_cameras: state.camera_manager.active_streaming_count(),
+        active_rtsp_sources: main_rtsp_sources + sub_rtsp_sources,
+        main_rtsp_sources,
+        sub_rtsp_sources,
+        transcode_sources,
+        active_rtsp_sessions,
+        active_webrtc_sessions,
+        active_ffmpeg_processes,
+        h265_camera_count,
+        h264_camera_count,
+        substream_compliant_count,
+        cameras: cameras_diag,
+    };
+
+    (StatusCode::OK, Json(ApiResponse::success(payload))).into_response()
 }
 
 async fn list_streams_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -94,6 +332,19 @@ async fn stop_stream_handler(
     }
 }
 
+async fn reconnect_stream_handler(
+    Path(camera_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    match state.camera_manager.reconnect_camera(&camera_id).await {
+        Ok(_) => {
+            let _ = state.ws_tx.send(WsMessage::StreamStarted { camera_id: camera_id.clone() });
+            (StatusCode::OK, Json(ApiResponse::<()>::message("Explicit stream reconnect initiated"))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::<()>::error(&e.to_string()))).into_response(),
+    }
+}
+
 async fn stream_status_handler(
     Path(camera_id): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -125,30 +376,69 @@ async fn stream_status_handler(
     }
 }
 
+fn is_hevc_codec(codec: Option<&str>) -> bool {
+    codec
+        .map(|c| {
+            let u = c.to_ascii_uppercase();
+            u.contains("H265") || u.contains("H.265") || u.contains("HEVC")
+        })
+        .unwrap_or(false)
+}
+
 fn select_whep_paths(
     camera_id: &str,
     profile: &str,
     has_sub_stream: Option<bool>,
     sub_ready: Option<bool>,
     main_ready: Option<bool>,
+    sub_codec: Option<&str>,
+    main_codec: Option<&str>,
 ) -> (String, String, String) {
     let main_path = format!("cam_{}_main", camera_id);
     let sub_path = format!("cam_{}_sub", camera_id);
-    let h264_transcode_path = format!("cam_{}_h264", camera_id);
+    let main_h264_path = format!("cam_{}_h264", camera_id);
+    let sub_h264_path = format!("cam_{}_sub_h264", camera_id);
 
-    let (primary_path, fallback_path) = if profile == "main" {
-        (main_path, sub_path)
-    } else if has_sub_stream == Some(false) {
+    if profile == "main" {
+        let primary = if is_hevc_codec(main_codec) {
+            main_h264_path.clone()
+        } else {
+            main_path.clone()
+        };
+        let fallback = if has_sub_stream == Some(true) {
+            sub_path
+        } else {
+            main_path
+        };
+        return (primary, fallback, main_h264_path);
+    }
+
+    if has_sub_stream == Some(false) {
         // Single-stream camera shares main_url; avoid guaranteed 404 probe on _sub
-        (main_path, sub_path)
-    } else if sub_ready == Some(false) && main_ready == Some(true) {
-        // Substream not ready while main is already streaming -> serve main immediately
-        (main_path, sub_path)
-    } else {
-        (sub_path, main_path)
-    };
+        let primary = if is_hevc_codec(main_codec) {
+            main_h264_path.clone()
+        } else {
+            main_path.clone()
+        };
+        return (primary, main_path, main_h264_path);
+    }
 
-    (primary_path, fallback_path, h264_transcode_path)
+    if sub_ready == Some(false) && main_ready == Some(true) {
+        // Substream genuinely failed while main is streaming -> serve main fallback
+        let primary = if is_hevc_codec(main_codec) {
+            main_h264_path.clone()
+        } else {
+            main_path.clone()
+        };
+        return (primary, sub_path, main_h264_path);
+    }
+
+    let primary = if is_hevc_codec(sub_codec) {
+        sub_h264_path.clone()
+    } else {
+        sub_path
+    };
+    (primary, main_path, sub_h264_path)
 }
 
 async fn negotiate_whep_paths(
@@ -162,8 +452,8 @@ async fn negotiate_whep_paths(
     let mut negotiated_path = primary_path.to_string();
     let mut answer = mediamtx.whep_offer(primary_path, sdp_offer).await?;
 
-    // 2. If 404 or 5xx (single-stream camera or broken on-demand substream), try alternate profile
-    if answer.status == 404 || answer.status >= 500 {
+    // 2. If 404 or 5xx (single-stream camera or unavailable primary path), try alternate profile if different
+    if (answer.status == 404 || answer.status >= 500) && fallback_path != primary_path {
         tracing::warn!(
             primary_path = %primary_path,
             fallback_path = %fallback_path,
@@ -178,9 +468,9 @@ async fn negotiate_whep_paths(
         }
     }
 
-    // 3. On HTTP 400 (codec mismatch like H.265/HEVC or bad substream SDP), try on-demand H.264 transcoder,
-    //    and if that fails, fall back to the alternate profile path (e.g., _main) when different.
-    if answer.status == 400 {
+    // 3. On HTTP 400 (codec mismatch like H.265/HEVC), try on-demand H.264 transcoder for this profile,
+    //    and if that fails, fall back to the alternate profile path when different.
+    if answer.status == 400 && negotiated_path != h264_transcode_path {
         tracing::warn!(
             path = %negotiated_path,
             error_body = %answer.sdp.trim(),
@@ -201,7 +491,7 @@ async fn negotiate_whep_paths(
                 );
             }
         }
-        if !h264_ok && negotiated_path != fallback_path {
+        if !h264_ok && negotiated_path != fallback_path && fallback_path != primary_path {
             if let Ok(alt_ans) = mediamtx.whep_offer(fallback_path, sdp_offer).await {
                 if alt_ans.status == 201 {
                     negotiated_path = fallback_path.to_string();
@@ -231,6 +521,7 @@ async fn whep_offer_handler(
     let sub_path_name = format!("cam_{}_sub", camera_id);
     let main_ready = state.camera_manager.is_path_ready(&main_path_name);
     let sub_ready_raw = state.camera_manager.is_path_ready(&sub_path_name);
+    let worker_running = state.camera_manager.is_worker_running(&camera_id);
     let already_ready = main_ready == Some(true)
         || sub_ready_raw == Some(true)
         || metrics.as_ref().map(|m| m.is_ready).unwrap_or(false);
@@ -238,21 +529,26 @@ async fn whep_offer_handler(
     tracing::info!(
         camera_id = %camera_id,
         profile = %profile,
+        worker_running,
         main_ready = ?main_ready,
         sub_ready = ?sub_ready_raw,
         sub_failed,
         "WHEP offer received"
     );
 
-    // Ensure a worker exists only if none is running; never interrupt an existing worker's backoff
-    if !already_ready {
+    // Only start a worker if it is genuinely absent; a browser WHEP retry MUST NOT restart or interrupt a running worker.
+    if !worker_running && !already_ready {
         if let Err(e) = state.camera_manager.ensure_worker_started(&camera_id).await {
             tracing::warn!(camera_id = %camera_id, error = %e, "Ensure worker started failed on WHEP");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
         }
     }
 
-    // For on-demand substreams, treat idle (not-yet-pulled) as None so we still try _sub first,
-    // unless a previous substream attempt already recorded an error.
+    // For substreams, treat idle/starting as None so we try _sub first unless substream actually recorded an error.
     let effective_sub_ready = if sub_ready_raw == Some(true) {
         Some(true)
     } else if sub_failed {
@@ -261,20 +557,30 @@ async fn whep_offer_handler(
         None
     };
 
-    let (primary_path, fallback_path, h264_transcode_path) =
-        select_whep_paths(&camera_id, profile, has_sub_stream, effective_sub_ready, main_ready);
+    let sub_codec = metrics.as_ref().and_then(|m| m.sub_codec.as_deref());
+    let main_codec = metrics.as_ref().and_then(|m| m.main_codec.as_deref());
 
-    // Fast path: reuse cached negotiated path (e.g., _h264 for HEVC cameras or _main for single-stream)
+    let (primary_path, fallback_path, h264_transcode_path) = select_whep_paths(
+        &camera_id,
+        profile,
+        has_sub_stream,
+        effective_sub_ready,
+        main_ready,
+        sub_codec,
+        main_codec,
+    );
+
+    // Fast path: reuse cached negotiated path (e.g., _sub_h264 / _h264 for HEVC cameras or _main for single-stream)
     let mut attempt_res = None;
     if let Some(cached_path) = state.camera_manager.get_cached_whep_path(&camera_id, profile) {
         if let Ok(cached_ans) = mtx.whep_offer(&cached_path, &body).await {
             if cached_ans.status == 201 {
                 attempt_res = Some(Ok((cached_path, cached_ans)));
             } else {
-                state.camera_manager.clear_cached_whep_path(&camera_id);
+                state.camera_manager.clear_cached_whep_path_for_profile(&camera_id, profile);
             }
         } else {
-            state.camera_manager.clear_cached_whep_path(&camera_id);
+            state.camera_manager.clear_cached_whep_path_for_profile(&camera_id, profile);
         }
     }
 
@@ -315,17 +621,22 @@ async fn whep_offer_handler(
     match attempt_res {
         Ok((negotiated_path, answer)) => {
             if answer.status == 201 {
-                if negotiated_path.ends_with("_sub") {
+                if negotiated_path.ends_with("_sub") || negotiated_path.ends_with("_sub_h264") {
                     state.camera_manager.record_sub_stream_ready(&camera_id);
-                } else if profile == "sub" && has_sub_stream == Some(true) && primary_path.ends_with("_sub") {
-                    state.camera_manager.record_sub_stream_failure(
-                        &camera_id,
-                        "Substream unavailable; using main fallback".to_string(),
-                    );
+                } else if negotiated_path.ends_with("_main") || negotiated_path.ends_with("_h264") {
+                    if profile == "main" {
+                        state.camera_manager.record_main_stream_ready(&camera_id);
+                    } else if profile == "sub" && has_sub_stream == Some(true) && primary_path.ends_with("_sub") {
+                        state.camera_manager.record_sub_stream_failure(
+                            &camera_id,
+                            "Substream unavailable; using main fallback".to_string(),
+                        );
+                    }
                 }
 
                 let is_permanent_override = (profile == "sub" && has_sub_stream == Some(false))
-                    || negotiated_path.ends_with("_h264");
+                    || negotiated_path.ends_with("_h264")
+                    || negotiated_path.ends_with("_sub_h264");
                 if is_permanent_override {
                     state.camera_manager.set_cached_whep_path(
                         &camera_id,
@@ -375,6 +686,11 @@ async fn whep_offer_handler(
                         &camera_id,
                         format!("WHEP HTTP {}", answer.status),
                     );
+                } else if profile == "main" {
+                    state.camera_manager.record_main_stream_failure(
+                        &camera_id,
+                        format!("Main stream WHEP HTTP {}", answer.status),
+                    );
                 }
                 tracing::warn!(
                     camera_id = %camera_id,
@@ -413,10 +729,14 @@ async fn whep_patch_handler(
 
     let profile = query.stream.as_deref().unwrap_or("sub");
     let primary_path = format!("cam_{}_{}", camera_id, if profile == "main" { "main" } else { "sub" });
+    let sub_h264_path = format!("cam_{}_sub_h264", camera_id);
     let h264_path = format!("cam_{}_h264", camera_id);
     let fallback_path = format!("cam_{}_{}", camera_id, if profile == "main" { "sub" } else { "main" });
 
     if state.camera_manager.mediamtx().whep_patch(&primary_path, &session_id, &body).await.is_ok() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if state.camera_manager.mediamtx().whep_patch(&sub_h264_path, &session_id, &body).await.is_ok() {
         return StatusCode::NO_CONTENT.into_response();
     }
     if state.camera_manager.mediamtx().whep_patch(&fallback_path, &session_id, &body).await.is_ok() {
@@ -445,10 +765,12 @@ async fn whep_delete_handler(
 
     let profile = query.stream.as_deref().unwrap_or("sub");
     let primary_path = format!("cam_{}_{}", camera_id, if profile == "main" { "main" } else { "sub" });
+    let sub_h264_path = format!("cam_{}_sub_h264", camera_id);
     let h264_path = format!("cam_{}_h264", camera_id);
     let fallback_path = format!("cam_{}_{}", camera_id, if profile == "main" { "sub" } else { "main" });
 
     let _ = state.camera_manager.mediamtx().whep_delete(&primary_path, &session_id).await;
+    let _ = state.camera_manager.mediamtx().whep_delete(&sub_h264_path, &session_id).await;
     let _ = state.camera_manager.mediamtx().whep_delete(&fallback_path, &session_id).await;
     let _ = state.camera_manager.mediamtx().whep_delete(&h264_path, &session_id).await;
     StatusCode::NO_CONTENT.into_response()
@@ -563,36 +885,45 @@ mod tests {
 
     #[test]
     fn test_select_whep_paths_skips_sub_when_single_stream() {
-        let (primary, fallback, h264) = select_whep_paths("cam1", "sub", Some(false), None, None);
+        let (primary, fallback, h264) = select_whep_paths("cam1", "sub", Some(false), None, None, None, None);
         assert_eq!(primary, "cam_cam1_main");
-        assert_eq!(fallback, "cam_cam1_sub");
+        assert_eq!(fallback, "cam_cam1_main");
         assert_eq!(h264, "cam_cam1_h264");
     }
 
     #[test]
     fn test_select_whep_paths_uses_sub_when_dual_stream() {
-        let (primary, fallback, _) = select_whep_paths("cam1", "sub", Some(true), Some(true), Some(true));
+        let (primary, fallback, h264) = select_whep_paths("cam1", "sub", Some(true), Some(true), Some(true), None, None);
         assert_eq!(primary, "cam_cam1_sub");
         assert_eq!(fallback, "cam_cam1_main");
+        assert_eq!(h264, "cam_cam1_sub_h264");
+    }
+
+    #[test]
+    fn test_select_whep_paths_routes_hevc_substream_to_sub_h264() {
+        let (primary, fallback, h264) = select_whep_paths("cam1", "sub", Some(true), Some(true), None, Some("H.265"), Some("H.265"));
+        assert_eq!(primary, "cam_cam1_sub_h264");
+        assert_eq!(fallback, "cam_cam1_main");
+        assert_eq!(h264, "cam_cam1_sub_h264");
     }
 
     #[test]
     fn test_select_whep_paths_falls_back_to_main_when_sub_unready() {
-        let (primary, fallback, _) = select_whep_paths("cam1", "sub", Some(true), Some(false), Some(true));
+        let (primary, fallback, _) = select_whep_paths("cam1", "sub", Some(true), Some(false), Some(true), None, None);
         assert_eq!(primary, "cam_cam1_main");
         assert_eq!(fallback, "cam_cam1_sub");
     }
 
     #[test]
     fn test_select_whep_paths_main_profile() {
-        let (primary, fallback, _) = select_whep_paths("cam1", "main", Some(true), Some(true), Some(true));
+        let (primary, fallback, _) = select_whep_paths("cam1", "main", Some(true), Some(true), Some(true), None, None);
         assert_eq!(primary, "cam_cam1_main");
         assert_eq!(fallback, "cam_cam1_sub");
     }
 
     #[test]
     fn test_select_whep_paths_tries_idle_ondemand_sub_first() {
-        let (primary, fallback, _) = select_whep_paths("cam1", "sub", Some(true), None, Some(true));
+        let (primary, fallback, _) = select_whep_paths("cam1", "sub", Some(true), None, Some(true), None, None);
         assert_eq!(primary, "cam_cam1_sub");
         assert_eq!(fallback, "cam_cam1_main");
     }

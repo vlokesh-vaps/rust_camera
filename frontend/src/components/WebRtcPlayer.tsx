@@ -5,6 +5,29 @@ import {
   RefreshCw,
   Maximize2,
 } from 'lucide-react';
+import { streamApi } from '../services/api';
+
+export interface PlayerTelemetry {
+  cameraId: string;
+  cameraName: string;
+  streamProfile: 'main' | 'sub';
+  connectionState: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'offline';
+  decodedFps: number;
+  framesDecoded: number;
+  framesDropped: number;
+  bytesReceived: number;
+  bitrateKbps: number;
+  width: number;
+  height: number;
+  errorMessage: string | null;
+  updatedAt: number;
+}
+
+const playerTelemetryMap = new Map<string, PlayerTelemetry>();
+
+export function getPlayerTelemetrySnapshot(): PlayerTelemetry[] {
+  return Array.from(playerTelemetryMap.values());
+}
 
 interface WebRtcPlayerProps {
   cameraId: string;
@@ -27,7 +50,8 @@ interface WebRtcPlayerProps {
 
 const FAST_RETRY_ATTEMPTS = 6;
 const STALL_POLL_MS = 4000;
-const STALL_THRESHOLD_MS = 16000;
+const STALL_THRESHOLD_MS = 18000;
+const DENSE_STALL_THRESHOLD_MS = 26000;
 const STALL_REQUIRED_TICKS = 4;
 const FRAME_START_TIMEOUT_MS = 10000;
 const DENSE_FRAME_START_TIMEOUT_MS = 20000;
@@ -35,6 +59,32 @@ const DISCONNECT_GRACE_MS = 4000;
 const WHEP_TIMEOUT_MS = 12000;
 const DENSE_WHEP_TIMEOUT_MS = 20000;
 const MAX_CONCURRENT_WHEP = 4;
+
+function formatWhepErrorReason(status: number, rawBody: string): { message: string; isInitializing: boolean } {
+  let parsed = rawBody.trim();
+  try {
+    const json = JSON.parse(rawBody);
+    if (json && typeof json.error === 'string') parsed = json.error;
+    else if (json && typeof json.message === 'string') parsed = json.message;
+  } catch {}
+
+  if (status === 503 || status === 404) {
+    return {
+      message: parsed && parsed !== 'Stream initializing' ? parsed : 'Stream initializing on server',
+      isInitializing: true,
+    };
+  }
+  if (status === 400) {
+    if (parsed.toLowerCase().includes('codec')) {
+      return { message: 'Unsupported codec (H.265 fallback failed)', isInitializing: false };
+    }
+    return { message: parsed ? `Codec/SDP error: ${parsed}` : 'WHEP SDP rejected (HTTP 400)', isInitializing: false };
+  }
+  if (status >= 500) {
+    return { message: parsed ? `Media server error (${status}): ${parsed}` : `Media server error (HTTP ${status})`, isInitializing: false };
+  }
+  return { message: parsed ? `HTTP ${status}: ${parsed}` : `WHEP failed (HTTP ${status})`, isInitializing: false };
+}
 
 // Module-level semaphore to prevent 66-80 simultaneous POST /whep calls from starving
 // the browser's 6-connection-per-origin HTTP/1.1 pool.
@@ -92,8 +142,10 @@ export default function WebRtcPlayer({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const sessionUrlRef = useRef<string | null>(null);
+  const staggerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stallIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stallStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const disconnectGraceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const videoFrameCallbackIdRef = useRef<number | null>(null);
@@ -108,11 +160,21 @@ export default function WebRtcPlayer({
   isEnabledRef.current = isEnabled;
   const isPageActiveRef = useRef<boolean>(isPageActive);
   isPageActiveRef.current = isPageActive;
+  const isOnlineRef = useRef<boolean>(isOnline);
+  isOnlineRef.current = isOnline;
+  const isCompactRef = useRef<boolean>(isCompact);
+  isCompactRef.current = isCompact;
   const isNanoRef = useRef<boolean>(isNano);
   isNanoRef.current = isNano;
-  const lastFramesRef = useRef<{ frames: number; bytes: number; stallTicks: number }>({
+  const slotNumberRef = useRef<number | undefined>(slotNumber);
+  slotNumberRef.current = slotNumber;
+  const cameraNameRef = useRef<string>(cameraName);
+  cameraNameRef.current = cameraName;
+  const lastFramesRef = useRef<{ frames: number; dropped: number; bytes: number; ts: number; stallTicks: number }>({
     frames: 0,
+    dropped: 0,
     bytes: 0,
+    ts: 0,
     stallTicks: 0,
   });
 
@@ -124,14 +186,44 @@ export default function WebRtcPlayer({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
 
-  const cleanupWebRtc = useCallback(() => {
+  const telemetryKey = `${cameraId}:${streamProfile}`;
+
+  const updateTelemetry = useCallback(
+    (partial: Partial<PlayerTelemetry>) => {
+      const prev = playerTelemetryMap.get(telemetryKey);
+      playerTelemetryMap.set(telemetryKey, {
+        cameraId,
+        cameraName: cameraNameRef.current,
+        streamProfile,
+        connectionState: connectionStateRef.current,
+        decodedFps: prev?.decodedFps ?? 0,
+        framesDecoded: prev?.framesDecoded ?? 0,
+        framesDropped: prev?.framesDropped ?? 0,
+        bytesReceived: prev?.bytesReceived ?? 0,
+        bitrateKbps: prev?.bitrateKbps ?? 0,
+        width: prev?.width ?? 0,
+        height: prev?.height ?? 0,
+        errorMessage: prev?.errorMessage ?? null,
+        updatedAt: Date.now(),
+        ...partial,
+      });
+    },
+    [cameraId, streamProfile, telemetryKey]
+  );
+
+  const clearAttemptResources = useCallback(() => {
     attemptIdRef.current += 1;
     firstFrameConfirmedRef.current = false;
     lastFrameTimestampRef.current = 0;
 
-    if (retryTimeoutRef.current) {
-      clearTimeout(retryTimeoutRef.current);
-      retryTimeoutRef.current = null;
+    if (staggerTimerRef.current) {
+      clearTimeout(staggerTimerRef.current);
+      staggerTimerRef.current = null;
+    }
+
+    if (stallStartTimeoutRef.current) {
+      clearTimeout(stallStartTimeoutRef.current);
+      stallStartTimeoutRef.current = null;
     }
 
     if (stallIntervalRef.current) {
@@ -191,25 +283,45 @@ export default function WebRtcPlayer({
       videoRef.current.srcObject = null;
     }
 
-    lastFramesRef.current = { frames: 0, bytes: 0, stallTicks: 0 };
+    lastFramesRef.current = { frames: 0, dropped: 0, bytes: 0, ts: 0, stallTicks: 0 };
   }, [cameraId, streamProfile]);
+
+  const cleanupWebRtc = useCallback(() => {
+    if (retryTimeoutRef.current) {
+      clearTimeout(retryTimeoutRef.current);
+      retryTimeoutRef.current = null;
+    }
+    clearAttemptResources();
+    playerTelemetryMap.delete(telemetryKey);
+  }, [clearAttemptResources, telemetryKey]);
 
   const connectWebRtcRef = useRef<() => void>(() => {});
 
   const scheduleRetry = useCallback(
     (reason: string, fastRetry = false) => {
-      if (retryTimeoutRef.current || !isActiveRef.current || !isEnabledRef.current) return;
+      if (!isActiveRef.current || !isEnabledRef.current) return;
+      // Enforce strictly one retry timer per player and tear down stale connection/requests immediately
+      if (retryTimeoutRef.current) return;
+
+      clearAttemptResources();
 
       const nextCount = retryCountRef.current + 1;
       retryCountRef.current = nextCount;
+      const nextState = nextCount > FAST_RETRY_ATTEMPTS ? 'offline' : 'reconnecting';
       setRetryCount(nextCount);
       setErrorMessage(reason);
-      setConnectionState(nextCount > FAST_RETRY_ATTEMPTS ? 'offline' : 'reconnecting');
+      setConnectionState(nextState);
+      updateTelemetry({
+        connectionState: nextState,
+        decodedFps: 0,
+        bitrateKbps: 0,
+        errorMessage: reason,
+      });
 
       const baseDelay =
         fastRetry && nextCount <= FAST_RETRY_ATTEMPTS
-          ? Math.min(500 + (nextCount - 1) * 350, 2200)
-          : Math.min(1800 * Math.pow(1.4, Math.min(nextCount - 1, 6)), 15000);
+          ? Math.min(600 + (nextCount - 1) * 400, 2500)
+          : Math.min(2000 * Math.pow(1.4, Math.min(nextCount - 1, 6)), 15000);
       const jitter = (Math.random() * 0.25 + 0.85) * baseDelay;
 
       console.warn('[WebRtcPlayer]', {
@@ -228,7 +340,7 @@ export default function WebRtcPlayer({
         }
       }, jitter);
     },
-    [cameraId, streamProfile]
+    [cameraId, streamProfile, clearAttemptResources, updateTelemetry]
   );
 
   const confirmDecodedFrame = useCallback(
@@ -247,29 +359,54 @@ export default function WebRtcPlayer({
           clearTimeout(retryTimeoutRef.current);
           retryTimeoutRef.current = null;
         }
+        if (
+          videoFrameCallbackIdRef.current !== null &&
+          videoRef.current &&
+          'cancelVideoFrameCallback' in videoRef.current
+        ) {
+          try {
+            (videoRef.current as any).cancelVideoFrameCallback(videoFrameCallbackIdRef.current);
+          } catch {}
+          videoFrameCallbackIdRef.current = null;
+        }
         retryCountRef.current = 0;
         setRetryCount(0);
         setErrorMessage(null);
         setConnectionState('connected');
+        updateTelemetry({
+          connectionState: 'connected',
+          width: videoRef.current?.videoWidth ?? 0,
+          height: videoRef.current?.videoHeight ?? 0,
+          errorMessage: null,
+        });
         console.info('[WebRtcPlayer]', {
           event: 'first_decoded_frame',
           cameraId,
           streamProfile,
           source,
+          width: videoRef.current?.videoWidth ?? 0,
+          height: videoRef.current?.videoHeight ?? 0,
           timestamp: now,
         });
       }
     },
-    [cameraId, streamProfile]
+    [cameraId, streamProfile, updateTelemetry]
   );
 
   const connectWebRtc = useCallback(async () => {
-    if (!isActive || !isEnabled) return;
+    if (!isActiveRef.current || !isEnabledRef.current) return;
 
-    cleanupWebRtc();
+    if (retryTimeoutRef.current) {
+      clearTimeout(retryTimeoutRef.current);
+      retryTimeoutRef.current = null;
+    }
+    clearAttemptResources();
     const currentAttempt = attemptIdRef.current;
-    setConnectionState((prev) => (prev === 'offline' ? 'offline' : 'connecting'));
+
+    const nextInitialState = connectionStateRef.current === 'offline' ? 'offline' : 'connecting';
+    setConnectionState(nextInitialState);
     setErrorMessage(null);
+    updateTelemetry({ connectionState: nextInitialState, errorMessage: null });
 
     try {
       const pc = new RTCPeerConnection({
@@ -321,10 +458,17 @@ export default function WebRtcPlayer({
           videoEl.play().catch(() => {});
 
           if ('requestVideoFrameCallback' in videoEl) {
-            const onFrame = () => {
+            const onFrame = (_now: number, metadata?: { presentedFrames?: number }) => {
               if (attemptIdRef.current !== currentAttempt || !videoRef.current) return;
-              confirmDecodedFrame(currentAttempt, 'rvfc');
-              videoFrameCallbackIdRef.current = (videoRef.current as any).requestVideoFrameCallback(onFrame);
+              const hasDimensions = videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0;
+              const hasPresented = (metadata?.presentedFrames ?? 0) > 0;
+              if (hasDimensions || hasPresented) {
+                confirmDecodedFrame(currentAttempt, 'rvfc');
+                return;
+              }
+              if (!firstFrameConfirmedRef.current) {
+                videoFrameCallbackIdRef.current = (videoRef.current as any).requestVideoFrameCallback(onFrame);
+              }
             };
             videoFrameCallbackIdRef.current = (videoEl as any).requestVideoFrameCallback(onFrame);
           }
@@ -346,10 +490,6 @@ export default function WebRtcPlayer({
             frameTimeoutRef.current = setTimeout(() => {
               frameTimeoutRef.current = null;
               if (attemptIdRef.current === currentAttempt && !firstFrameConfirmedRef.current) {
-                if (stallIntervalRef.current) {
-                  clearInterval(stallIntervalRef.current);
-                  stallIntervalRef.current = null;
-                }
                 scheduleRetry('Video frame timeout (no frames decoded)', true);
               }
             }, frameTimeoutMs);
@@ -363,23 +503,11 @@ export default function WebRtcPlayer({
                 pcRef.current &&
                 pcRef.current.connectionState === 'disconnected'
               ) {
-                if (stallIntervalRef.current) {
-                  clearInterval(stallIntervalRef.current);
-                  stallIntervalRef.current = null;
-                }
                 scheduleRetry('WebRTC peer disconnected', false);
               }
             }, DISCONNECT_GRACE_MS);
           }
         } else if (state === 'failed') {
-          if (disconnectGraceTimeoutRef.current) {
-            clearTimeout(disconnectGraceTimeoutRef.current);
-            disconnectGraceTimeoutRef.current = null;
-          }
-          if (stallIntervalRef.current) {
-            clearInterval(stallIntervalRef.current);
-            stallIntervalRef.current = null;
-          }
           scheduleRetry('WebRTC connection failed', false);
         }
       };
@@ -394,21 +522,25 @@ export default function WebRtcPlayer({
           iceState,
         });
         if (iceState === 'failed') {
-          if (stallIntervalRef.current) {
-            clearInterval(stallIntervalRef.current);
-            stallIntervalRef.current = null;
-          }
           scheduleRetry('ICE connection failed', false);
         }
       };
 
-      // Watchdog: confirm initial decoded frames & detect genuine frozen video streams while foregrounded
-      stallIntervalRef.current = setInterval(async () => {
+      // Staggered watchdog: confirms initial decoded frames, measures FPS/drops,
+      // and avoids false reconnects when RTP bytes are arriving during browser/GPU throttling.
+      const runWatchdogTick = async () => {
         if (attemptIdRef.current !== currentAttempt || !pcRef.current) return;
+        if (!isActiveRef.current || !isEnabledRef.current) return;
         if (!isPageActiveRef.current || document.hidden) {
           lastFramesRef.current.stallTicks = 0;
           lastFrameTimestampRef.current = Date.now();
           return;
+        }
+        const isVideoPaused = Boolean(videoRef.current?.paused);
+        if (isVideoPaused && videoRef.current?.srcObject) {
+          videoRef.current.play().catch(() => {});
+          lastFramesRef.current.stallTicks = 0;
+          lastFrameTimestampRef.current = Date.now();
         }
         if (pcRef.current.connectionState !== 'connected') return;
 
@@ -419,28 +551,55 @@ export default function WebRtcPlayer({
           stats.forEach((report) => {
             if (report.type === 'inbound-rtp' && report.kind === 'video') {
               const frames = Number(report.framesDecoded ?? 0);
+              const dropped = Number(report.framesDropped ?? 0);
               const bytes = Number(report.bytesReceived ?? 0);
+              const now = Date.now();
               const prev = lastFramesRef.current;
+              const dtSecs = prev.ts > 0 ? Math.max((now - prev.ts) / 1000, 0.5) : STALL_POLL_MS / 1000;
 
               if (frames > 0 && !firstFrameConfirmedRef.current) {
                 confirmDecodedFrame(currentAttempt, 'rtp_stats');
               }
 
+              const fps = prev.ts > 0 ? Math.round(((frames - prev.frames) / dtSecs) * 10) / 10 : 0;
+              const kbps = prev.ts > 0 ? Math.round(((bytes - prev.bytes) * 8) / (dtSecs * 1000)) : 0;
+
+              updateTelemetry({
+                connectionState: firstFrameConfirmedRef.current ? 'connected' : connectionStateRef.current,
+                decodedFps: Math.max(0, fps),
+                framesDecoded: frames,
+                framesDropped: dropped,
+                bytesReceived: bytes,
+                bitrateKbps: Math.max(0, kbps),
+                width: videoRef.current?.videoWidth ?? Number(report.frameWidth ?? 0),
+                height: videoRef.current?.videoHeight ?? Number(report.frameHeight ?? 0),
+              });
+
               if (!firstFrameConfirmedRef.current) {
                 prev.frames = frames;
+                prev.dropped = dropped;
                 prev.bytes = bytes;
+                prev.ts = now;
                 return;
               }
 
-              if (frames > prev.frames) {
+              // If either decoded frames OR incoming RTP bytes progressed (or video was browser-paused), the link is alive.
+              if (isVideoPaused || frames > prev.frames || bytes > prev.bytes) {
                 prev.frames = frames;
+                prev.dropped = dropped;
                 prev.bytes = bytes;
+                prev.ts = now;
                 prev.stallTicks = 0;
-                lastFrameTimestampRef.current = Date.now();
+                lastFrameTimestampRef.current = now;
               } else {
+                prev.ts = now;
                 prev.stallTicks += 1;
-                const stalledMs = Date.now() - lastFrameTimestampRef.current;
-                if (prev.stallTicks >= STALL_REQUIRED_TICKS && stalledMs >= STALL_THRESHOLD_MS) {
+                const stalledMs = now - lastFrameTimestampRef.current;
+                const stallLimit =
+                  isNanoRef.current || isCompactRef.current
+                    ? DENSE_STALL_THRESHOLD_MS
+                    : STALL_THRESHOLD_MS;
+                if (prev.stallTicks >= STALL_REQUIRED_TICKS && stalledMs >= stallLimit) {
                   console.warn('[WebRtcPlayer]', {
                     event: 'watchdog_reconnect',
                     cameraId,
@@ -448,21 +607,27 @@ export default function WebRtcPlayer({
                     stalledMs,
                     lastDecodedFrameTs: lastFrameTimestampRef.current,
                     framesDecoded: frames,
+                    bytesReceived: bytes,
                   });
-                  if (stallIntervalRef.current) {
-                    clearInterval(stallIntervalRef.current);
-                    stallIntervalRef.current = null;
-                  }
-                  scheduleRetry('Video stalled (no decoded frames)', true);
+                  scheduleRetry('Stream stalled (no RTP packets or frames)', true);
                 }
               }
             }
           });
         } catch {}
-      }, STALL_POLL_MS);
+      };
+
+      const initialPollOffset = Math.floor(Math.random() * 1500);
+      stallStartTimeoutRef.current = setTimeout(() => {
+        stallStartTimeoutRef.current = null;
+        if (attemptIdRef.current !== currentAttempt) return;
+        stallIntervalRef.current = setInterval(runWatchdogTick, STALL_POLL_MS);
+      }, initialPollOffset);
 
       const offer = await pc.createOffer();
+      if (attemptIdRef.current !== currentAttempt) return;
       await pc.setLocalDescription(offer);
+      if (attemptIdRef.current !== currentAttempt) return;
 
       if (pc.iceGatheringState !== 'complete') {
         await new Promise<void>((resolve) => {
@@ -531,15 +696,8 @@ export default function WebRtcPlayer({
 
       if (!response.ok) {
         const errText = await response.text();
-        let parsedMsg = errText;
-        try {
-          const json = JSON.parse(errText);
-          if (json && typeof json.error === 'string') parsedMsg = json.error;
-        } catch {}
-        const isInitializing = response.status === 503 || response.status === 404;
-        const err = new Error(
-          parsedMsg ? `HTTP ${response.status}: ${parsedMsg}` : `WHEP failed: HTTP ${response.status}`
-        );
+        const { message, isInitializing } = formatWhepErrorReason(response.status, errText);
+        const err = new Error(message);
         (err as any).isInitializing = isInitializing;
         throw err;
       }
@@ -571,21 +729,21 @@ export default function WebRtcPlayer({
     } catch (err: any) {
       if (attemptIdRef.current !== currentAttempt) return;
       const isInit = Boolean(err?.isInitializing);
-      const reason = isInit ? 'Stream initializing (HTTP 503)' : err?.message || 'WebRTC connection failed';
+      const reason = err?.message || (isInit ? 'Stream initializing on server' : 'WebRTC connection failed');
       scheduleRetry(reason, isInit);
     }
-  }, [cameraId, streamProfile, isActive, isEnabled, cleanupWebRtc, scheduleRetry, confirmDecodedFrame]);
+  }, [cameraId, streamProfile, clearAttemptResources, scheduleRetry, confirmDecodedFrame, updateTelemetry]);
 
   connectWebRtcRef.current = connectWebRtc;
 
-  // Staggered connection on mount / profile switch / viewport activation
+  // Staggered connection on mount / profile switch / active activation
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
     if (isActive && isEnabled) {
-      const slotIdx = slotNumber ? slotNumber - 1 : 0;
+      const slotIdx = slotNumberRef.current ? slotNumberRef.current - 1 : 0;
       const stagger = Math.min(slotIdx * 35, 3500);
       if (stagger > 0) {
-        timer = setTimeout(() => {
+        staggerTimerRef.current = setTimeout(() => {
+          staggerTimerRef.current = null;
           connectWebRtc();
         }, stagger);
       } else {
@@ -600,10 +758,9 @@ export default function WebRtcPlayer({
     }
 
     return () => {
-      if (timer) clearTimeout(timer);
       cleanupWebRtc();
     };
-  }, [cameraId, streamProfile, isActive, isEnabled, slotNumber, connectWebRtc, cleanupWebRtc]);
+  }, [cameraId, streamProfile, isActive, isEnabled, connectWebRtc, cleanupWebRtc]);
 
   // Resume playback immediately when returning to the Live Matrix view
   useEffect(() => {
@@ -638,6 +795,9 @@ export default function WebRtcPlayer({
     retryCountRef.current = 0;
     setRetryCount(0);
     setErrorMessage(null);
+    if (!isOnlineRef.current) {
+      streamApi.reconnect(cameraId).catch(() => {});
+    }
     connectWebRtc();
   };
 
@@ -735,26 +895,28 @@ export default function WebRtcPlayer({
             } font-semibold text-red-400`}
             title={errorMessage ?? undefined}
           >
-            Reconnecting…
+            {!isEnabled ? 'Disabled' : 'Offline / Retrying'}
           </p>
           {errorMessage && !isUltraCompact && !isNano && (
             <p className="text-[10px] text-zinc-400 max-w-[90%] truncate" title={errorMessage}>
               {errorMessage}
             </p>
           )}
-          <button
-            type="button"
-            className={`btn-secondary btn-sm ${
-              isNano
-                ? 'text-[7px] py-0 px-1'
-                : isUltraCompact
-                ? 'text-[8px] py-0 px-1.5'
-                : 'text-[10px] py-0.5 px-2.5'
-            } mt-0.5`}
-            onClick={handleManualReconnect}
-          >
-            <RefreshCw size={isNano ? 7 : 9} className="mr-0.5 inline" /> Retry Now
-          </button>
+          {isEnabled && (
+            <button
+              type="button"
+              className={`btn-secondary btn-sm ${
+                isNano
+                  ? 'text-[7px] py-0 px-1'
+                  : isUltraCompact
+                  ? 'text-[8px] py-0 px-1.5'
+                  : 'text-[10px] py-0.5 px-2.5'
+              } mt-0.5`}
+              onClick={handleManualReconnect}
+            >
+              <RefreshCw size={isNano ? 7 : 9} className="mr-0.5 inline" /> Retry Now
+            </button>
+          )}
         </div>
       )}
 

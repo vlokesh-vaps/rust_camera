@@ -10,6 +10,7 @@ import type {
   UpdateGroupRequest,
   DashboardStats,
   StreamInfo,
+  StreamsDiagnostics,
   SystemHealth,
   SystemResources,
   ApiResponse,
@@ -159,9 +160,19 @@ export const streamApi = {
     await api.post(`/streams/${cameraId}/stop`);
   },
 
+  reconnect: async (cameraId: string): Promise<void> => {
+    await api.post(`/streams/${cameraId}/reconnect`);
+  },
+
   getStatus: async (cameraId: string): Promise<StreamInfo> => {
     const { data } = await api.get<ApiResponse<StreamInfo>>(`/streams/${cameraId}/status`);
     if (!data.data) throw new Error('Stream not found');
+    return data.data;
+  },
+
+  diagnostics: async (): Promise<StreamsDiagnostics> => {
+    const { data } = await api.get<ApiResponse<StreamsDiagnostics>>('/streams/diagnostics');
+    if (!data.data) throw new Error('Failed to load stream diagnostics');
     return data.data;
   },
 };

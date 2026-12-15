@@ -154,6 +154,50 @@ export interface StreamInfo {
   dropped_frames: number | null;
 }
 
+export interface CameraStreamDiagnostic {
+  camera_id: string;
+  camera_name: string;
+  is_ready: boolean;
+  main_ready: boolean;
+  sub_ready: boolean;
+  main_error: string | null;
+  sub_error: string | null;
+  has_sub_stream: boolean;
+  main_source_active: boolean;
+  sub_source_active: boolean;
+  main_codec: string | null;
+  sub_codec: string | null;
+  main_resolution: string | null;
+  sub_resolution: string | null;
+  main_fps: number | null;
+  sub_fps: number | null;
+  main_bitrate_kbps: number;
+  sub_bitrate_kbps: number;
+  substream_target_ok: boolean | null;
+  substream_validation_note: string | null;
+  active_readers: number;
+}
+
+export interface StreamsDiagnostics {
+  cpu_usage_percent: number;
+  memory_total_mb: number;
+  memory_used_mb: number;
+  memory_usage_percent: number;
+  active_workers: number;
+  active_streaming_cameras: number;
+  active_rtsp_sources: number;
+  main_rtsp_sources: number;
+  sub_rtsp_sources: number;
+  transcode_sources: number;
+  active_rtsp_sessions: number;
+  active_webrtc_sessions: number;
+  active_ffmpeg_processes: number;
+  h265_camera_count: number;
+  h264_camera_count: number;
+  substream_compliant_count: number;
+  cameras: CameraStreamDiagnostic[];
+}
+
 export interface DashboardStats {
   total_cameras: number;
   online_cameras: number;
@@ -191,7 +235,7 @@ export interface ApiResponse<T> {
 }
 
 // Grid layout
-export type GridSize = 1 | 4 | 9 | 16 | 25 | 32 | 36 | 64 | 80 | 128;
+export type GridSize = 1 | 4 | 9 | 16 | 25 | 32 | 36 | 48 | 64 | 80 | 100 | 128;
 
 export interface GridPosition {
   slot: number;

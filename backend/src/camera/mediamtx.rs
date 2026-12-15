@@ -19,9 +19,24 @@ pub struct MediaPathInfo {
     #[serde(default)]
     pub bytes_received: u64,
     #[serde(default)]
+    pub bytes_sent: u64,
+    #[serde(default)]
     pub readers: usize,
     #[serde(default)]
+    pub webrtc_readers: usize,
+    #[serde(default)]
+    pub rtsp_readers: usize,
+    #[serde(default)]
+    pub source_active: bool,
+    #[serde(default)]
     pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaPathConfig {
+    pub source: Option<String>,
+    pub source_on_demand: bool,
+    pub rtsp_transport: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +99,43 @@ impl MediaMtxClient {
         }
     }
 
+    /// Read the configured path settings from MediaMTX (returns None if 404 or unsupported by mock)
+    pub async fn get_path_config(&self, name: &str) -> Result<Option<MediaPathConfig>> {
+        let get_url = format!("{}/v3/config/paths/get/{}", self.api_base, name);
+        let resp = self
+            .http
+            .get(&get_url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| anyhow!("MediaMTX get path config failed: {}", e))?;
+
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(anyhow!("MediaMTX get path config HTTP {}", status));
+        }
+
+        let val: serde_json::Value = resp.json().await?;
+        let source = val.get("source").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if source.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(MediaPathConfig {
+            source,
+            source_on_demand: val
+                .get("sourceOnDemand")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            rtsp_transport: val
+                .get("rtspTransport")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        }))
+    }
+
     /// Add or update a camera RTSP ingestion path in MediaMTX
     pub async fn add_or_update_path(
         &self,
@@ -92,12 +144,32 @@ impl MediaMtxClient {
         transport: &str,
         on_demand: bool,
     ) -> Result<()> {
+        self.add_or_update_path_with_close_after(name, source_url, transport, on_demand, "30s")
+            .await
+    }
+
+    /// Add or update a camera RTSP ingestion path in MediaMTX with configurable on-demand close timeout.
+    /// Avoids issuing a PATCH (which reloads the source reader in MediaMTX) if the existing config already matches.
+    pub async fn add_or_update_path_with_close_after(
+        &self,
+        name: &str,
+        source_url: &str,
+        transport: &str,
+        on_demand: bool,
+        close_after: &str,
+    ) -> Result<()> {
+        let rtsp_transport = if transport.eq_ignore_ascii_case("udp") {
+            "udp"
+        } else {
+            "tcp"
+        };
+
         let payload = serde_json::json!({
             "source": source_url,
             "sourceOnDemand": on_demand,
-            "rtspTransport": if transport.eq_ignore_ascii_case("udp") { "udp" } else { "tcp" },
+            "rtspTransport": rtsp_transport,
             "sourceOnDemandStartTimeout": "10s",
-            "sourceOnDemandCloseAfter": "30s"
+            "sourceOnDemandCloseAfter": close_after
         });
 
         let add_url = format!("{}/v3/config/paths/add/{}", self.api_base, name);
@@ -116,6 +188,16 @@ impl MediaMtxClient {
         }
 
         if status == 400 || status == 409 {
+            if let Ok(Some(existing)) = self.get_path_config(name).await {
+                if existing.source.as_deref() == Some(source_url)
+                    && existing.source_on_demand == on_demand
+                    && existing.rtsp_transport.as_deref() == Some(rtsp_transport)
+                {
+                    debug!("MediaMTX path '{}' config unchanged; skipping PATCH to keep ingestion intact", name);
+                    return Ok(());
+                }
+            }
+
             let patch_url = format!("{}/v3/config/paths/patch/{}", self.api_base, name);
             let patch_resp = self
                 .http
@@ -213,6 +295,36 @@ impl MediaMtxClient {
         Ok(results)
     }
 
+    /// Count items returned by a MediaMTX v3 list endpoint (returns None if unavailable)
+    async fn count_v3_list_items(&self, endpoint: &str) -> Option<usize> {
+        let url = format!("{}{}?itemsPerPage=1000", self.api_base, endpoint);
+        let resp = self
+            .http
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        if let Some(count) = val.get("itemCount").and_then(|v| v.as_u64()) {
+            return Some(count as usize);
+        }
+        val.get("items").and_then(|i| i.as_array()).map(|a| a.len())
+    }
+
+    /// Query MediaMTX active WebRTC sessions count
+    pub async fn count_webrtc_sessions(&self) -> Option<usize> {
+        self.count_v3_list_items("/v3/webrtcsessions/list").await
+    }
+
+    /// Query MediaMTX active RTSP client sessions count
+    pub async fn count_rtsp_sessions(&self) -> Option<usize> {
+        self.count_v3_list_items("/v3/rtspsessions/list").await
+    }
+
     /// WebRTC WHEP negotiation: forwards browser SDP offer to MediaMTX
     pub async fn whep_offer(&self, path_name: &str, sdp_offer: &str) -> Result<WhepAnswer> {
         let whep_url = format!("{}/{}/whep", self.whep_base, path_name);
@@ -292,7 +404,22 @@ fn normalize_http_base(addr: &str) -> String {
 fn parse_path_info(name: String, val: &serde_json::Value) -> MediaPathInfo {
     let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
     let bytes_received = val.get("bytesReceived").and_then(|v| v.as_u64()).unwrap_or(0);
-    let readers = val.get("readers").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    let bytes_sent = val.get("bytesSent").and_then(|v| v.as_u64()).unwrap_or(0);
+    let reader_arr = val.get("readers").and_then(|v| v.as_array());
+    let readers = reader_arr.map(|a| a.len()).unwrap_or(0);
+    let mut webrtc_readers = 0usize;
+    let mut rtsp_readers = 0usize;
+    if let Some(arr) = reader_arr {
+        for item in arr {
+            if let Some(kind) = item.get("type").and_then(|t| t.as_str()) {
+                if kind.eq_ignore_ascii_case("webRTCSession") {
+                    webrtc_readers += 1;
+                } else if kind.eq_ignore_ascii_case("rtspSession") || kind.eq_ignore_ascii_case("rtspsSession") {
+                    rtsp_readers += 1;
+                }
+            }
+        }
+    }
     let tracks = val
         .get("tracks")
         .and_then(|t| t.as_array())
@@ -314,18 +441,26 @@ fn parse_path_info(name: String, val: &serde_json::Value) -> MediaPathInfo {
         })
         .unwrap_or_default();
 
-    let source = val
-        .get("source")
-        .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| {
+    let source_val = val.get("source");
+    // In MediaMTX v1.x, an idle on-demand path can still include a source object without an active id
+    // or with ready=false and bytesReceived=0. Only count it as actively ingesting when ready or bytes > 0.
+    let source_active = ready || bytes_received > 0;
+    let source = source_val.and_then(|v| {
+        v.as_str().map(|s| s.to_string()).or_else(|| {
             v.get("type").and_then(|t| t.as_str()).map(|s| s.to_string())
-        }));
+        })
+    });
 
     MediaPathInfo {
         name,
         ready,
         tracks,
         bytes_received,
+        bytes_sent,
         readers,
+        webrtc_readers,
+        rtsp_readers,
+        source_active,
         source,
     }
 }
@@ -596,6 +731,9 @@ mod tests {
         assert!(info.ready);
         assert_eq!(info.bytes_received, 102400);
         assert_eq!(info.readers, 1);
+        assert_eq!(info.webrtc_readers, 1);
+        assert_eq!(info.rtsp_readers, 0);
+        assert!(info.source_active);
         assert_eq!(info.tracks, vec!["H264".to_string(), "AAC".to_string()]);
     }
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, memo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import {
@@ -14,15 +14,16 @@ import {
   X,
   ChevronLeft,
   ChevronRight,
+  Activity,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { cameraApi, groupApi, layoutApi } from '../services/api';
+import { cameraApi, groupApi, layoutApi, streamApi } from '../services/api';
 import { useAppStore } from '../hooks/useStore';
-import WebRtcPlayer from '../components/WebRtcPlayer';
+import WebRtcPlayer, { getPlayerTelemetrySnapshot, type PlayerTelemetry } from '../components/WebRtcPlayer';
 import type { Camera as CameraType, GridSize } from '../types';
 
-const GRID_OPTIONS: GridSize[] = [1, 4, 9, 16, 25, 32, 36, 64, 80, 128];
-const PAGED_PAGE_SIZE = 16; // Best GPU/CPU balance for 64/80/128-camera walls (4x4 active decoders per page)
+const GRID_OPTIONS: GridSize[] = [1, 4, 9, 16, 25, 32, 36, 48, 64, 80, 100, 128];
+const PAGED_PAGE_SIZE = 16; // Best GPU/CPU balance for 64/128-camera paged walls (4x4 active decoders per page)
 const MAX_WARM_PAGES = 2; // Keep current + previous page warm (max 32 decoders) on paged walls
 
 export function getSmartGridSize(count: number): GridSize {
@@ -33,9 +34,39 @@ export function getSmartGridSize(count: number): GridSize {
   if (count <= 25) return 25;
   if (count <= 32) return 32;
   if (count <= 36) return 36;
+  if (count <= 48) return 48;
   if (count <= 64) return 64;
   if (count <= 80) return 80;
+  if (count <= 100) return 100;
   return 128;
+}
+
+interface NativePlaybackStats {
+  available: boolean;
+  adapter_name: string;
+  adapter_luid: number | null;
+  active_streams: number;
+  sub_streams: number;
+  main_streams: number;
+  fullscreen_slot: number | null;
+  last_error: string | null;
+}
+
+function getTauriCore() {
+  return (window as any).__TAURI__?.core as
+    | { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> }
+    | undefined;
+}
+
+function getTauriEvent() {
+  return (window as any).__TAURI__?.event as
+    | {
+        listen: <T = unknown>(
+          event: string,
+          handler: (event: { payload: T }) => void
+        ) => Promise<() => void>;
+      }
+    | undefined;
 }
 
 interface LiveViewPageProps {
@@ -62,7 +93,53 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
   const [selectingSlot, setSelectingSlot] = useState<number | null>(null);
   const [currentPage, setCurrentPage] = useState(0);
   const [warmPages, setWarmPages] = useState<number[]>([0]);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [playerTelemetry, setPlayerTelemetry] = useState<PlayerTelemetry[]>([]);
+  const [nativeAvailable, setNativeAvailable] = useState(false);
+  const [nativeStats, setNativeStats] = useState<NativePlaybackStats | null>(null);
+  const [viewportBounds, setViewportBounds] = useState({ x: 0, y: 0, width: 0, height: 0 });
+  const gridViewportRef = useRef<HTMLDivElement | null>(null);
   const layoutHydratedRef = useRef(false);
+
+  useEffect(() => {
+    const core = getTauriCore();
+    if (!core) return;
+    let mounted = true;
+    core
+      .invoke<boolean>('is_native_playback_available')
+      .then((available) => {
+        if (mounted && available) {
+          setNativeAvailable(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const { data: backendDiagnostics } = useQuery({
+    queryKey: ['stream-diagnostics'],
+    queryFn: streamApi.diagnostics,
+    enabled: showDiagnostics && isPageActive,
+    refetchInterval: 2500,
+  });
+
+  useEffect(() => {
+    (window as any).__VMS_DIAGNOSTICS__ = () => getPlayerTelemetrySnapshot();
+    return () => {
+      delete (window as any).__VMS_DIAGNOSTICS__;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showDiagnostics || !isPageActive) return;
+    setPlayerTelemetry(getPlayerTelemetrySnapshot());
+    const id = setInterval(() => {
+      setPlayerTelemetry(getPlayerTelemetrySnapshot());
+    }, 2000);
+    return () => clearInterval(id);
+  }, [showDiagnostics, isPageActive]);
 
   const { data: cameras = [] } = useQuery({
     queryKey: ['cameras'],
@@ -131,10 +208,11 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
     }
   }, [isPageActive, searchParams, setSelectedGroupId]);
 
-  // Reset page when grid size changes
+  // Reset page and exit fullscreen when grid size changes
   useEffect(() => {
     setCurrentPage(0);
     setWarmPages([0]);
+    setFullscreenSlot(null);
   }, [currentGridSize]);
 
   // Escape exits solo zoom view only while Live Matrix is active
@@ -166,17 +244,22 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
   const startSlot = isPagedWall ? safePage * PAGED_PAGE_SIZE : 0;
   const visibleCount = isPagedWall ? Math.min(PAGED_PAGE_SIZE, currentGridSize - startSlot) : currentGridSize;
 
+  const warmRecencyRef = useRef<number[]>([0]);
+
   useEffect(() => {
     if (!isPagedWall) return;
+    const updatedOrder = [
+      safePage,
+      ...warmRecencyRef.current.filter((p) => p !== safePage && p < totalPages),
+    ].slice(0, MAX_WARM_PAGES);
+    warmRecencyRef.current = updatedOrder;
+    // Keep rendered page layers sorted in ascending index order so React never reorders DOM nodes
+    const sorted = [...updatedOrder].sort((a, b) => a - b);
     setWarmPages((prev) => {
-      const next = [safePage, ...prev.filter((p) => p !== safePage && p < totalPages)].slice(
-        0,
-        MAX_WARM_PAGES
-      );
-      if (next.length === prev.length && next.every((p, idx) => p === prev[idx])) {
+      if (sorted.length === prev.length && sorted.every((p, idx) => p === prev[idx])) {
         return prev;
       }
-      return next;
+      return sorted;
     });
   }, [isPagedWall, safePage, totalPages]);
 
@@ -196,7 +279,11 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
     ? 8
     : currentGridSize === 36
     ? 6
+    : currentGridSize === 48
+    ? 8
     : currentGridSize === 80
+    ? 10
+    : currentGridSize === 100
     ? 10
     : Math.round(Math.sqrt(visibleCount));
 
@@ -216,37 +303,210 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
     ? 4
     : currentGridSize === 36
     ? 6
+    : currentGridSize === 48
+    ? 6
     : currentGridSize === 80
     ? 8
+    : currentGridSize === 100
+    ? 10
     : Math.ceil(visibleCount / cols);
 
   const isCompact = !isPagedWall && currentGridSize >= 16;
   const isUltraCompact = !isPagedWall && currentGridSize >= 32;
   const isNano = !isPagedWall && currentGridSize >= 80;
 
-  const ensureWorkerConnected = (cam: CameraType | undefined) => {
-    if (cam && cam.enabled && cam.status?.connection_status !== 'connected') {
-      connectMutation.mutate(cam.id);
+  // Measure video wall bounds for native D3D11 child HWND
+  useEffect(() => {
+    if (!nativeAvailable) return;
+    const el = gridViewportRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const next = {
+        x: Math.max(0, Math.round(rect.left * dpr)),
+        y: Math.max(0, Math.round(rect.top * dpr)),
+        width: Math.max(0, Math.round(rect.width * dpr)),
+        height: Math.max(0, Math.round(rect.height * dpr)),
+      };
+      setViewportBounds((prev) =>
+        prev.x === next.x &&
+        prev.y === next.y &&
+        prev.width === next.width &&
+        prev.height === next.height
+          ? prev
+          : next
+      );
+    };
+
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [nativeAvailable, isFleetSidebarCollapsed, showDiagnostics, groups.length, isPageActive]);
+
+  // Listen to native D3D11 HWND double-clicks to toggle solo fullscreen
+  useEffect(() => {
+    if (!nativeAvailable || !isPageActive) return;
+    const evt = getTauriEvent();
+    if (!evt) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+
+    evt
+      .listen<number>('native-slot-dblclick', (event) => {
+        const clickedSlot = event.payload;
+        if (typeof clickedSlot === 'number') {
+          setFullscreenSlot((curr) => (curr === clickedSlot ? null : clickedSlot));
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [nativeAvailable, isPageActive]);
+
+  // Sync visible grid slots & viewport bounds to native D3D11 engine
+  useEffect(() => {
+    if (!nativeAvailable) return;
+    const core = getTauriCore();
+    if (!core) return;
+
+    const slots: Array<{
+      slot: number;
+      camera_id: string;
+      has_sub_stream: boolean;
+      enabled: boolean;
+    }> = [];
+
+    for (let idx = 0; idx < visibleCount; idx++) {
+      const slot = startSlot + idx;
+      const pos = gridPositions.find((p) => p.slot === slot);
+      if (!pos?.camera_id) continue;
+      const cam = allCams.find((c) => c.id === pos.camera_id);
+      if (!cam) continue;
+      slots.push({
+        slot,
+        camera_id: cam.id,
+        has_sub_stream: Boolean(cam.sub_stream_url && cam.sub_stream_url !== cam.main_stream_url),
+        enabled: cam.enabled,
+      });
     }
-  };
+
+    const visible =
+      isPageActive &&
+      !draggingCameraId &&
+      selectingSlot === null &&
+      slots.length > 0 &&
+      viewportBounds.width > 0 &&
+      viewportBounds.height > 0;
+
+    core
+      .invoke('update_native_grid', {
+        slots,
+        cols,
+        rows,
+        pageStart: startSlot,
+        bounds: viewportBounds,
+        visible,
+      })
+      .catch(() => {});
+  }, [
+    nativeAvailable,
+    visibleCount,
+    startSlot,
+    gridPositions,
+    allCams,
+    cols,
+    rows,
+    viewportBounds,
+    isPageActive,
+    draggingCameraId,
+    selectingSlot,
+  ]);
+
+  // Sync fullscreen slot switching (substream -> main stream -> substream)
+  useEffect(() => {
+    if (!nativeAvailable) return;
+    const core = getTauriCore();
+    if (!core) return;
+    const fsPos =
+      fullscreenSlot !== null ? gridPositions.find((p) => p.slot === fullscreenSlot) : null;
+    core
+      .invoke('set_fullscreen_slot', {
+        slot: fullscreenSlot,
+        cameraId: fsPos?.camera_id ?? null,
+      })
+      .catch(() => {});
+  }, [nativeAvailable, fullscreenSlot, gridPositions]);
+
+  // Poll native D3D11 stats while Diagnostics panel is open
+  useEffect(() => {
+    if (!nativeAvailable || !showDiagnostics || !isPageActive) return;
+    const core = getTauriCore();
+    if (!core) return;
+    let active = true;
+    const fetchStats = () => {
+      core
+        .invoke<NativePlaybackStats>('get_native_playback_stats')
+        .then((stats) => {
+          if (active) setNativeStats(stats);
+        })
+        .catch(() => {});
+    };
+    fetchStats();
+    const id = setInterval(fetchStats, 2000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [nativeAvailable, showDiagnostics, isPageActive]);
+
+  const ensureWorkerConnected = useCallback(
+    (cam: CameraType | undefined) => {
+      const status = cam?.status?.connection_status;
+      if (cam && cam.enabled && (!status || status === 'disconnected' || status === 'failed')) {
+        connectMutation.mutate(cam.id);
+      }
+    },
+    [connectMutation]
+  );
 
   const handleSelectGroup = (groupId: string | null) => {
     setSelectedGroupId(groupId);
     setCurrentPage(0);
+    setFullscreenSlot(null);
     if (groupId) {
       setSearchParams({ group: groupId });
       const groupCams = allCams.filter((c) => c.group_id === groupId);
       const targetSize = getSmartGridSize(groupCams.length);
       setGridSize(targetSize);
 
-      for (let i = 0; i < targetSize; i++) {
-        if (i < groupCams.length) {
-          assignCameraToSlot(i, groupCams[i].id);
-          ensureWorkerConnected(groupCams[i]);
-        } else {
-          assignCameraToSlot(i, null);
+      const seen = new Set<string>();
+      const nextPositions = Array.from({ length: targetSize }, (_, i) => {
+        const cam = groupCams[i];
+        if (cam && !seen.has(cam.id)) {
+          seen.add(cam.id);
+          ensureWorkerConnected(cam);
+          return { slot: i, camera_id: cam.id };
         }
-      }
+        return { slot: i, camera_id: null };
+      });
+      setGridPositions(nextPositions);
 
       const groupObj = groups.find((g) => g.id === groupId);
       toast.success(
@@ -258,29 +518,41 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
     }
   };
 
-  const handleDrop = (slot: number, cameraId: string) => {
-    const cam = allCams.find((c) => c.id === cameraId);
-    const existingSlot = gridPositions.find((p) => p.camera_id === cameraId && p.slot !== slot);
-    if (existingSlot) {
-      assignCameraToSlot(existingSlot.slot, null);
-    }
-    assignCameraToSlot(slot, cameraId);
-    ensureWorkerConnected(cam);
-    if (cam) {
-      toast.success(
-        existingSlot
-          ? `Moved ${cam.name} from slot #${existingSlot.slot + 1} to slot #${slot + 1}`
-          : `Assigned ${cam.name} to slot #${slot + 1}`
-      );
-    }
-  };
+  const handleDrop = useCallback(
+    (slot: number, cameraId: string) => {
+      const cam = allCams.find((c) => c.id === cameraId);
+      const existingSlot = gridPositions.find((p) => p.camera_id === cameraId && p.slot !== slot);
+      assignCameraToSlot(slot, cameraId);
+      ensureWorkerConnected(cam);
+      if (cam) {
+        toast.success(
+          existingSlot
+            ? `Moved ${cam.name} from slot #${existingSlot.slot + 1} to slot #${slot + 1}`
+            : `Assigned ${cam.name} to slot #${slot + 1}`
+        );
+      }
+    },
+    [allCams, gridPositions, assignCameraToSlot, ensureWorkerConnected]
+  );
 
   // Removing a tile only clears the UI slot — never kills backend RTSP ingestion!
-  const removeFromSlot = (slot: number) => {
-    assignCameraToSlot(slot, null);
-  };
+  const removeFromSlot = useCallback(
+    (slot: number) => {
+      assignCameraToSlot(slot, null);
+      setFullscreenSlot((curr) => (curr === slot ? null : curr));
+    },
+    [assignCameraToSlot]
+  );
 
   const assignToFirstEmptySlot = (cameraId: string) => {
+    const alreadyAssigned = gridPositions.some(
+      (p) => p.slot < currentGridSize && p.camera_id === cameraId
+    );
+    if (alreadyAssigned) {
+      toast('Camera is already assigned to the grid.');
+      return;
+    }
+
     let targetSlot = -1;
     for (let i = 0; i < currentGridSize; i++) {
       const pos = gridPositions.find((p) => p.slot === i);
@@ -299,31 +571,38 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
   };
 
   const handleAutoFill = () => {
-    const unassigned = activeCams.filter(
-      (c) => !gridPositions.some((p) => p.camera_id === c.id)
+    const assignedIds = new Set(
+      gridPositions
+        .filter((p) => p.slot < currentGridSize && p.camera_id)
+        .map((p) => p.camera_id as string)
     );
+    const unassigned = activeCams.filter((c) => !assignedIds.has(c.id));
     if (unassigned.length === 0) {
       toast('All cameras are already placed in the grid.');
       return;
     }
 
     let count = 0;
-    for (let i = 0; i < currentGridSize && unassigned.length > 0; i++) {
+    const nextPositions = Array.from({ length: currentGridSize }, (_, i) => {
       const pos = gridPositions.find((p) => p.slot === i);
-      if (!pos || !pos.camera_id) {
-        const nextCam = unassigned.shift()!;
-        assignCameraToSlot(i, nextCam.id);
+      if (pos?.camera_id) {
+        return { slot: i, camera_id: pos.camera_id };
+      }
+      const nextCam = unassigned.shift();
+      if (nextCam) {
         ensureWorkerConnected(nextCam);
         count++;
+        return { slot: i, camera_id: nextCam.id };
       }
-    }
+      return { slot: i, camera_id: null };
+    });
+    setGridPositions(nextPositions);
     toast.success(`Assigned ${count} camera(s) to grid`);
   };
 
   const handleClearAll = () => {
-    for (let i = 0; i < currentGridSize; i++) {
-      assignCameraToSlot(i, null);
-    }
+    setFullscreenSlot(null);
+    setGridPositions(Array.from({ length: currentGridSize }, (_, i) => ({ slot: i, camera_id: null })));
     toast('Cleared all grid slots (cameras stay live in background)');
   };
 
@@ -362,9 +641,13 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
                   }`}
                   onClick={() => setGridSize(size)}
                   title={`${size} Camera Grid Layout ${
-                    size === 80
+                    size === 100
+                      ? '(10×10 Single Display)'
+                      : size === 80
                       ? '(10×8 Single Display)'
-                      : size >= 64
+                      : size === 48
+                      ? '(8×6 Single Display)'
+                      : size === 64 || size === 128
                       ? '(Paged 4×4 Smooth Mode)'
                       : ''
                   }`}
@@ -455,9 +738,38 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
                 {activeCams.length}
               </span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setShowDiagnostics((v) => !v)}
+              className={`px-2.5 py-1 text-xs font-medium rounded-lg border flex items-center gap-1.5 transition-all shadow-sm ${
+                showDiagnostics
+                  ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40'
+                  : 'bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700 hover:text-white'
+              }`}
+              title="Toggle live playback & stream codec diagnostics"
+            >
+              <Activity size={13} className={showDiagnostics ? 'text-emerald-400' : 'text-zinc-400'} />
+              <span>Diagnostics</span>
+            </button>
           </div>
 
           <div className="ml-auto flex items-center gap-3 text-xs text-zinc-400 font-mono">
+            {nativeAvailable && fullscreenSlot !== null && (
+              <button
+                type="button"
+                className="px-2.5 py-1 bg-primary-600 hover:bg-primary-500 text-white rounded-md text-xs font-sans font-semibold shadow-sm transition-colors flex items-center gap-1.5"
+                onClick={() => setFullscreenSlot(null)}
+              >
+                <Minimize2 size={13} />
+                Exit Solo Zoom (Esc)
+              </button>
+            )}
+            {nativeAvailable && (
+              <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-[10px]">
+                D3D11 Native
+              </span>
+            )}
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.8)] animate-pulse" />
               <span className="text-zinc-200 font-semibold">
@@ -517,45 +829,152 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
             })}
           </div>
         )}
+
+        {/* Playback & Fleet Diagnostics Panel */}
+        {showDiagnostics && (
+          <div className="pt-2 border-t border-zinc-800/80 space-y-2 text-[11px] font-mono">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">
+                  {nativeAvailable ? 'Native D3D11 Streams' : 'WebRTC Players'}
+                </p>
+                <p className="text-zinc-100 font-bold">
+                  {nativeAvailable
+                    ? nativeStats
+                      ? `${nativeStats.active_streams} active (${nativeStats.sub_streams} sub / ${nativeStats.main_streams} main)`
+                      : 'Initializing...'
+                    : `${playerTelemetry.filter((t) => t.connectionState === 'connected').length}/${playerTelemetry.length} Live`}
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">
+                  {nativeAvailable ? 'Hardware GPU' : 'Avg Decoded FPS'}
+                </p>
+                <p className="text-emerald-400 font-bold truncate" title={nativeStats?.adapter_name}>
+                  {nativeAvailable
+                    ? nativeStats?.adapter_name || 'Intel UHD 630'
+                    : (() => {
+                        const live = playerTelemetry.filter((t) => t.connectionState === 'connected');
+                        if (live.length === 0) return '0.0';
+                        const avg = live.reduce((s, t) => s + t.decodedFps, 0) / live.length;
+                        return avg.toFixed(1);
+                      })()}
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">Dropped Frames</p>
+                <p className="text-amber-400 font-bold">
+                  {playerTelemetry.reduce((s, t) => s + t.framesDropped, 0)}
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">Client Bitrate</p>
+                <p className="text-sky-400 font-bold">
+                  {(playerTelemetry.reduce((s, t) => s + t.bitrateKbps, 0) / 1000).toFixed(2)} Mbps
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">Server CPU / RAM</p>
+                <p className="text-zinc-100 font-bold">
+                  {backendDiagnostics
+                    ? `${backendDiagnostics.cpu_usage_percent.toFixed(0)}% · ${backendDiagnostics.memory_used_mb}MB`
+                    : '—'}
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">RTSP / WebRTC</p>
+                <p className="text-zinc-100 font-bold">
+                  {backendDiagnostics
+                    ? `${backendDiagnostics.active_rtsp_sources} src · ${backendDiagnostics.active_webrtc_sessions} whep`
+                    : '—'}
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">FFmpeg / H.265</p>
+                <p className="text-zinc-100 font-bold">
+                  {backendDiagnostics
+                    ? `${backendDiagnostics.active_ffmpeg_processes} ff · ${backendDiagnostics.h265_camera_count} hevc`
+                    : '—'}
+                </p>
+              </div>
+              <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                <p className="text-[10px] text-zinc-500">Sub Target Match</p>
+                <p className="text-zinc-100 font-bold">
+                  {backendDiagnostics
+                    ? `${backendDiagnostics.substream_compliant_count}/${backendDiagnostics.cameras.length}`
+                    : '—'}
+                </p>
+              </div>
+            </div>
+
+            {backendDiagnostics && backendDiagnostics.cameras.length > 0 && (
+              <div className="max-h-36 overflow-y-auto bg-zinc-950/90 border border-zinc-800 rounded-lg">
+                <table className="w-full text-left text-[10px]">
+                  <thead className="bg-zinc-900 text-zinc-400 sticky top-0">
+                    <tr>
+                      <th className="px-2 py-1">Camera</th>
+                      <th className="px-2 py-1">Sub</th>
+                      <th className="px-2 py-1">Main</th>
+                      <th className="px-2 py-1">Codec</th>
+                      <th className="px-2 py-1">Res / FPS</th>
+                      <th className="px-2 py-1">Sub Target (640x360 H.264 10-15fps)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60">
+                    {backendDiagnostics.cameras.slice(0, 100).map((c) => {
+                      const codec = c.sub_codec || c.main_codec || '—';
+                      const res = c.sub_resolution || c.main_resolution || '—';
+                      const fps = c.sub_fps ?? c.main_fps;
+                      return (
+                        <tr key={c.camera_id} className="text-zinc-300">
+                          <td className="px-2 py-0.5 truncate max-w-[140px]">{c.camera_name}</td>
+                          <td className={`px-2 py-0.5 ${c.sub_ready ? 'text-emerald-400' : 'text-zinc-500'}`}>
+                            {c.sub_ready ? 'OK' : c.sub_error ? 'ERR' : c.has_sub_stream ? 'DOWN' : 'N/A'}
+                          </td>
+                          <td className={`px-2 py-0.5 ${c.main_ready ? 'text-emerald-400' : c.main_source_active ? 'text-amber-400' : 'text-zinc-500'}`}>
+                            {c.main_ready ? 'OK' : c.main_error ? 'ERR' : 'IDLE'}
+                          </td>
+                          <td className={`px-2 py-0.5 ${codec.includes('265') ? 'text-amber-300 font-bold' : ''}`}>
+                            {codec}
+                          </td>
+                          <td className="px-2 py-0.5">
+                            {res}{fps ? ` @ ${fps.toFixed(1)}fps` : ''}
+                          </td>
+                          <td className={`px-2 py-0.5 truncate max-w-[260px] ${c.substream_target_ok === true ? 'text-emerald-400' : c.substream_target_ok === false ? 'text-amber-300' : 'text-zinc-500'}`}>
+                            {c.substream_validation_note || (c.has_sub_stream ? 'Pending probe' : 'Single-stream camera')}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Main Workspace */}
       <div className="flex gap-2.5 flex-1 overflow-hidden min-h-0">
-        <div className="relative flex-1 overflow-auto bg-zinc-950 rounded-xl p-1.5 border border-zinc-800/90 shadow-2xl flex flex-col min-h-0 min-w-0">
+        <div
+          ref={gridViewportRef}
+          className={`relative flex-1 ${
+            fullscreenSlot !== null ? 'overflow-hidden' : 'overflow-auto'
+          } bg-zinc-950 rounded-xl p-1.5 border border-zinc-800/90 shadow-2xl flex flex-col min-h-0 min-w-0`}
+        >
           {fullscreenSlot !== null && (
-            <div className="relative w-full h-full bg-black rounded-lg overflow-hidden flex-1 min-h-0 ring-1 ring-primary-500/50 z-20">
-              <CameraCell
-                key={`solo-${fullscreenSlot}`}
-                slot={fullscreenSlot}
-                camera={
-                  allCams.find(
-                    (c) =>
-                      c.id ===
-                      gridPositions.find((p) => p.slot === fullscreenSlot)?.camera_id
-                  ) ?? null
-                }
-                allCameras={allCams}
-                onRemove={() => removeFromSlot(fullscreenSlot)}
-                onDrop={(camId) => handleDrop(fullscreenSlot, camId)}
-                draggingCameraId={draggingCameraId}
-                isFullscreen
-                isPageActive={isPageActive}
-                isGridForeground={isPageActive}
-                defaultProfile="main"
-              />
-              <div className="absolute top-3 right-3 flex items-center gap-2 z-30">
-                <span className="text-[10px] font-mono bg-black/70 text-zinc-300 px-2 py-1 rounded border border-zinc-700 backdrop-blur-sm">
-                  Press Esc to exit
-                </span>
-                <button
-                  type="button"
-                  className="px-3 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded-md text-xs font-semibold shadow-xl border border-zinc-600 transition-colors flex items-center gap-1.5"
-                  onClick={() => setFullscreenSlot(null)}
-                >
-                  <Minimize2 size={13} className="text-primary-400" />
-                  Exit Solo Zoom
-                </button>
-              </div>
+            <div className="absolute top-3 right-3 flex items-center gap-2 z-40">
+              <span className="text-[10px] font-mono bg-black/75 text-zinc-300 px-2 py-1 rounded border border-zinc-700 backdrop-blur-sm">
+                Main Stream · Press Esc to exit
+              </span>
+              <button
+                type="button"
+                className="px-3 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 rounded-md text-xs font-semibold shadow-xl border border-zinc-600 transition-colors flex items-center gap-1.5"
+                onClick={() => setFullscreenSlot(null)}
+              >
+                <Minimize2 size={13} className="text-primary-400" />
+                Exit Solo Zoom
+              </button>
             </div>
           )}
           {(isPagedWall ? warmPages : [0]).map((pageIdx) => {
@@ -563,19 +982,20 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
             const pageCount = isPagedWall
               ? Math.min(PAGED_PAGE_SIZE, currentGridSize - pageStart)
               : currentGridSize;
-            const isActiveGridLayer =
-              fullscreenSlot === null && (!isPagedWall || pageIdx === safePage);
+            const isCurrentPage = !isPagedWall || pageIdx === safePage;
+            const isActiveGridLayer = fullscreenSlot === null && isCurrentPage;
+            // Keep static positioning on the current page grid so an in-place fullscreen cell
+            // expands to fill the outer workspace container without unmounting or creating a 2nd player.
+            const layerClass = isCurrentPage
+              ? 'z-10'
+              : 'absolute inset-1.5 opacity-0 pointer-events-none -z-10';
             return (
               <div
                 key={isPagedWall ? `page-${pageIdx}` : 'single-grid'}
-                aria-hidden={!isActiveGridLayer}
+                aria-hidden={!isActiveGridLayer && fullscreenSlot === null}
                 className={`grid ${
                   isNano ? 'gap-0.5' : isUltraCompact ? 'gap-1' : 'gap-1.5'
-                } flex-1 w-full h-full min-h-0 min-w-0 ${
-                  isActiveGridLayer
-                    ? 'relative z-10'
-                    : 'absolute inset-1.5 opacity-0 pointer-events-none -z-10'
-                }`}
+                } flex-1 w-full h-full min-h-0 min-w-0 ${layerClass}`}
                 style={{
                   gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
                   gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
@@ -586,6 +1006,7 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
                   const cam = pos?.camera_id
                     ? allCams.find((c) => c.id === pos.camera_id) ?? null
                     : null;
+                  const isSlotFullscreen = fullscreenSlot === slot;
                   return (
                     <CameraCell
                       key={slot}
@@ -594,19 +1015,27 @@ export default function LiveViewPage({ isPageActive = true }: LiveViewPageProps)
                       allCameras={allCams}
                       onRemove={() => removeFromSlot(slot)}
                       onDrop={(camId) => handleDrop(slot, camId)}
-                      onDoubleClick={() => setFullscreenSlot(slot)}
-                      onToggleFullscreen={() => setFullscreenSlot(slot)}
+                      onDoubleClick={() =>
+                        setFullscreenSlot((curr) => (curr === slot ? null : slot))
+                      }
+                      onToggleFullscreen={() =>
+                        setFullscreenSlot((curr) => (curr === slot ? null : slot))
+                      }
                       draggingCameraId={draggingCameraId}
                       isSelecting={selectingSlot === slot}
                       onToggleSelect={() =>
                         setSelectingSlot(selectingSlot === slot ? null : slot)
                       }
-                      defaultProfile={currentGridSize <= 4 ? 'main' : 'sub'}
-                      isPageActive={isPageActive && isActiveGridLayer}
-                      isGridForeground={isPageActive && isActiveGridLayer}
-                      isCompact={isCompact}
-                      isUltraCompact={isUltraCompact}
-                      isNano={isNano}
+                      isFullscreen={isSlotFullscreen}
+                      defaultProfile="sub"
+                      isPageActive={
+                        isPageActive && (isSlotFullscreen || (isCurrentPage && fullscreenSlot === null))
+                      }
+                      isGridForeground={isCurrentPage}
+                      isCompact={isSlotFullscreen ? false : isCompact}
+                      isUltraCompact={isSlotFullscreen ? false : isUltraCompact}
+                      isNano={isSlotFullscreen ? false : isNano}
+                      nativeMode={nativeAvailable}
                     />
                   );
                 })}
@@ -732,9 +1161,10 @@ interface CameraCellProps {
   isCompact?: boolean;
   isUltraCompact?: boolean;
   isNano?: boolean;
+  nativeMode?: boolean;
 }
 
-function CameraCell({
+const CameraCell = memo(function CameraCell({
   slot,
   camera,
   allCameras,
@@ -752,6 +1182,7 @@ function CameraCell({
   isCompact = false,
   isUltraCompact = false,
   isNano = false,
+  nativeMode = false,
 }: CameraCellProps) {
   const cellRef = useRef<HTMLDivElement | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -773,6 +1204,8 @@ function CameraCell({
   useEffect(() => {
     setStreamProfile(defaultProfile);
   }, [defaultProfile]);
+
+  const effectiveProfile: 'main' | 'sub' = isFullscreen ? 'main' : streamProfile;
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -808,11 +1241,15 @@ function CameraCell({
   return (
     <div
       ref={cellRef}
-      className={`camera-grid-cell relative rounded-lg border border-zinc-800/80 bg-zinc-900/80 overflow-hidden flex flex-col items-center justify-center transition-all w-full h-full min-w-0 min-h-0 ${
-        isDragOver
-          ? 'ring-2 ring-primary-500 bg-primary-950/40 border-primary-500 scale-[0.99]'
-          : ''
-      }`}
+      className={`camera-grid-cell ${
+        isFullscreen
+          ? 'absolute inset-1.5 z-30 rounded-lg border border-primary-500/60 bg-black ring-1 ring-primary-500/50 shadow-2xl'
+          : `relative rounded-lg border border-zinc-800/80 bg-zinc-900/80 w-full h-full ${
+              isDragOver
+                ? 'ring-2 ring-primary-500 bg-primary-950/40 border-primary-500 scale-[0.99]'
+                : ''
+            }`
+      } overflow-hidden flex flex-col items-center justify-center transition-all min-w-0 min-h-0`}
       onDragOver={handleDragOver}
       onDragEnter={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -820,24 +1257,38 @@ function CameraCell({
       onDoubleClick={onDoubleClick}
     >
       {camera ? (
-        <WebRtcPlayer
-          cameraId={camera.id}
-          cameraName={camera.name}
-          ipAddress={camera.ip_address}
-          rtspPort={camera.rtsp_port}
-          streamProfile={streamProfile}
-          isOnline={camera.status?.connection_status === 'connected'}
-          isEnabled={camera.enabled}
-          isActive={(isVisible && isGridForeground) || !!isFullscreen}
-          isPageActive={isPageActive}
-          onToggleProfile={toggleProfile}
-          onToggleFullscreen={onToggleFullscreen}
-          onRemove={onRemove}
-          slotNumber={slot + 1}
-          isCompact={isCompact}
-          isUltraCompact={isUltraCompact}
-          isNano={isNano}
-        />
+        nativeMode ? (
+          <div className="w-full h-full bg-black flex flex-col justify-between p-2 select-none">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-mono text-zinc-400">
+              <span className="truncate font-semibold text-zinc-200">{camera.name}</span>
+              <span className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-emerald-400">
+                {effectiveProfile.toUpperCase()}
+              </span>
+            </div>
+            <div className="text-[10px] font-mono text-zinc-600">
+              Slot #{slot + 1} · D3D11
+            </div>
+          </div>
+        ) : (
+          <WebRtcPlayer
+            cameraId={camera.id}
+            cameraName={camera.name}
+            ipAddress={camera.ip_address}
+            rtspPort={camera.rtsp_port}
+            streamProfile={effectiveProfile}
+            isOnline={camera.status?.connection_status === 'connected'}
+            isEnabled={camera.enabled}
+            isActive={isVisible || !!isFullscreen}
+            isPageActive={isPageActive}
+            onToggleProfile={isFullscreen ? undefined : toggleProfile}
+            onToggleFullscreen={onToggleFullscreen}
+            onRemove={onRemove}
+            slotNumber={slot + 1}
+            isCompact={isCompact}
+            isUltraCompact={isUltraCompact}
+            isNano={isNano}
+          />
+        )
       ) : (
         <div
           className="absolute inset-0 flex flex-col items-center justify-center p-1 text-zinc-600 hover:text-zinc-300 hover:bg-zinc-800/40 transition-all cursor-pointer overflow-hidden select-none"
@@ -889,4 +1340,4 @@ function CameraCell({
       )}
     </div>
   );
-}
+});

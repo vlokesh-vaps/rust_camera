@@ -1,6 +1,6 @@
 # RTSP VMS — Camera Management System
 
-A high-performance, production-grade **Video Management System (VMS)** and **RTSP IP Camera Manager** built with a **Rust (Axum + Tokio + SQLite)** backend, **MediaMTX** media server (WebRTC WHEP + RTSP loopback), **React (TypeScript + Vite + Tailwind CSS)** frontend, and a **Tauri v2** native Windows desktop wrapper & Setup Wizard installer. Engineered to ingest and monitor fleets of up to **300 IP cameras** with sub-second WebRTC live playback.
+A high-performance, production-grade **Video Management System (VMS)** and **RTSP IP Camera Manager** built with a **Rust (Axum + Tokio + SQLite)** backend, **MediaMTX** media server (WebRTC WHEP + RTSP loopback), **React (TypeScript + Vite + Tailwind CSS)** frontend, and a **Tauri v2** native Windows desktop application with **D3D11 + GStreamer hardware-accelerated playback** and NSIS Setup Wizard installer. Engineered for **66–100+ simultaneous visible cameras** (and fleets up to **300 IP cameras**) with substream grid playback and main-stream solo zoom.
 
 ---
 
@@ -9,7 +9,9 @@ A high-performance, production-grade **Video Management System (VMS)** and **RTS
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │             RTSP VMS Desktop App (Tauri v2 / WebView2 .exe)             │
-│           Native Window Controls (Minimize / Maximize / Close)          │
+│  • React Live Matrix UI (layouts, drag-drop, pagination, diagnostics)   │
+│  • Native D3D11 Child HWND (Intel UHD 630 d3d11va + d3d11compositor)    │
+│    └─ Pulls local RTSP loopback (:8554/cam_<id>_sub | _main) directly   │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ Embedded HTTP + WS (127.0.0.1:8080)
                                 ▼
@@ -18,6 +20,7 @@ A high-performance, production-grade **Video Management System (VMS)** and **RTS
 │  • Embedded React SPA (rust-embed)      • REST APIs (/api/*) + WS (/ws) │
 │  • WHEP WebRTC Signaling Proxy          • AES-256-GCM Credential Vault  │
 │  • Coalesced SQLite Batch Status Writer • Bulk MediaMTX Poller (2s)     │
+│  • Stream Diagnostics & ffprobe Codec/FPS/Resolution Inspector          │
 └───────────────┬───────────────────────────────────┬─────────────────────┘
                 │ HTTP Keep-Alive Pool              │ SQLx Pool (WAL Mode)
                 │ (:9997 API / :8889 WHEP)          │ + Batch Transactions
@@ -46,18 +49,25 @@ A high-performance, production-grade **Video Management System (VMS)** and **RTS
 2. **Zero-Stall SQLite Batching ([queries.rs](backend/src/database/queries.rs), [camera/mod.rs](backend/src/camera/mod.rs))**
    - Coalesces concurrent status transitions across 300 camera workers via `StatusWriteQueue` and flushes them in **one SQLite transaction** (`flush_camera_status_batch`), eliminating 5+ second SQLite single-writer lock stalls (`SQLITE_BUSY` / slow-query warnings) while still pushing WebSocket updates instantaneously.
    - Camera and stream listing endpoints use a single `LEFT JOIN` query (`list_cameras_with_details`) instead of N+1 queries.
-3. **Accurate Readiness & Fast WHEP Negotiation ([streams.rs](backend/src/api/streams.rs))**
-   - Camera workers remain in `connecting` / `starting` until MediaMTX confirms `ready == true` or video frames arrive, preventing premature `Online` badges and `404 → 503` client retry storms.
+3. **Independent Main/Substream Readiness & Safe WHEP Lifecycle ([streams.rs](backend/src/api/streams.rs), [camera/mod.rs](backend/src/camera/mod.rs))**
+   - Main and substream readiness are tracked independently so a failed substream never marks a healthy main stream offline.
+   - Browser WHEP retries reuse existing healthy MediaMTX paths and never restart already-running camera workers (explicit user reconnect remains available via `POST /api/streams/:id/reconnect`).
    - `whep_offer_handler` waits briefly (up to 1.5s) via `wait_until_ready` if a camera is mid-handshake before returning `503`.
 4. **H.264 Default + Bundled H.265/HEVC Fallback ([mediamtx.yml](config/mediamtx.yml))**
    - H.264 cameras stream via zero-copy WebRTC passthrough (`cam_<id>_main` / `cam_<id>_sub`).
-   - On HTTP `400` (HEVC/H.265 codec mismatch), MediaMTX transparently triggers an on-demand low-latency FFmpeg H.264 transcoder (`-fflags nobuffer -flags low_delay -g 15 -keyint_min 15`) using the bundled `bin/ffmpeg.exe` over the local `:8554` RTSP loopback.
+   - On HTTP `400` (HEVC/H.265 codec mismatch), MediaMTX transparently triggers an on-demand low-latency FFmpeg H.264 transcoder (`-fflags nobuffer -flags low_delay -g 15 -keyint_min 15`) using the bundled `bin/ffmpeg.exe` over the local `:8554` RTSP loopback (`cam_<id>_sub_h264` / `cam_<id>_h264`).
    - Uses `webrtcIPsFromInterfaces: true` without stale hardcoded LAN IPs.
-5. **Resilient WebRTC Player & Paged 64/128-Camera Wall ([WebRtcPlayer.tsx](frontend/src/components/WebRtcPlayer.tsx), [LiveViewPage.tsx](frontend/src/pages/LiveViewPage.tsx))**
+5. **Resilient WebRTC Player, Substream Grid & Diagnostics ([WebRtcPlayer.tsx](frontend/src/components/WebRtcPlayer.tsx), [LiveViewPage.tsx](frontend/src/pages/LiveViewPage.tsx))**
    - Removing or clearing a tile from the video wall **no longer disconnects** the backend RTSP ingestion worker (`disconnect` remains explicit on the Cameras page).
-   - `WebRtcPlayer` performs staggered connection startup, continuous capped background auto-recovery (no permanent lockout), instant WebSocket recovery triggers, and an `RTCStatsReport` video-stall watchdog (`framesDecoded` / `bytesReceived`).
-   - `64` and `128` camera grids use **16-per-page (4×4) Paged Matrix** controls with substream defaults (`sub` for `>= 9` grids, `main` for `<= 4` or Solo Zoom) and persistent layout storage in SQLite (`/api/layouts/default`).
-6. **Windows Job-Object Process Safety**
+   - `WebRtcPlayer` enforces a single retry timer per player, cancels stale WHEP requests, marks a tile **Live** only after decoded video frames arrive (`RTCStatsReport`), and avoids false reconnects during browser background throttling.
+   - Grid playback uses substreams (`sub`), while opening solo full-screen switches the same tile in-place to the main stream (`main`) without unmounting or creating a second player. `64` and `128` camera grids use **16-per-page (4×4) Paged Matrix** controls with persistent layout storage in SQLite (`/api/layouts/default`).
+   - Built-in **Diagnostics** panel (`GET /api/streams/diagnostics`) reports per-camera codec (`H.264`/`H.265`), resolution, FPS, substream target compliance (`640×360 H.264 10–15fps`), CPU/RAM, active RTSP/WebRTC sessions, and FFmpeg count.
+6. **Native Windows D3D11 + GStreamer Desktop Playback ([native_player.rs](src-tauri/src/native_player.rs))**
+   - In the Tauri desktop app, `LiveViewPage` automatically detects native D3D11 playback (`is_native_playback_available`) and renders all visible tiles in a single borderless `WS_CHILD` HWND using `d3d11compositor` → `d3d11videosink` pinned to Intel UHD Graphics 630 (`0x8086`) with `d3d11va` hardware decoding for both H.264 and H.265.
+   - Pulls directly from MediaMTX's local `:8554` RTSP loopback (`cam_<id>_sub` in grid, `cam_<id>_main` in solo full-screen), while browser clients continue using WebRTC/WHEP unchanged.
+7. **Bulk Excel / CSV Camera Import ([CameraImportModal.tsx](frontend/src/components/CameraImportModal.tsx))**
+   - Supports importing camera fleets from `.xlsx` or `.csv` using the bundled template ([sample_camera_list.xlsx](frontend/public/sample_camera_list.xlsx) / [sample_camera_list.csv](frontend/public/sample_camera_list.csv)) via `POST /api/cameras/bulk`.
+8. **Windows Job-Object Process Safety**
    - `MediaMtxSupervisor` runs `bin/mediamtx.exe` hidden (`CREATE_NO_WINDOW`), writes logs to `logs/mediamtx.log`, prepends `bin/` to `PATH` for `ffmpeg.exe`, and binds the child process to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so `mediamtx.exe` never leaks on exit or crash.
 
 ---
@@ -65,9 +75,10 @@ A high-performance, production-grade **Video Management System (VMS)** and **RTS
 ## 🚀 Quick Start (Development)
 
 ### Prerequisites
-- **Rust 1.75+** (MSVC toolchain on Windows 11 x64)
+- **Rust 1.75+** (MSVC toolchain on Windows 10/11 x64 + Visual Studio Build Tools `vcvars64.bat`)
 - **Node.js 18+** & **npm**
 - **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 10/11)
+- **GStreamer 1.0 MSVC x86_64** (runtime + dev libraries, e.g. `C:\Users\admin\AppData\Local\Programs\gstreamer\1.0\msvc_x86_64`) for building/running the native D3D11 desktop player
 - `bin/mediamtx.exe` and `bin/ffmpeg.exe` (included in `bin/`)
 
 ### 1. Start Backend Server (Dev)
@@ -96,7 +107,20 @@ Open **http://localhost:5173** (Vite proxies `/api` and `/ws` to `http://127.0.0
 
 ## 🖥️ Windows Desktop `.exe` & Setup Wizard Installer
 
-Build the native **Tauri v2 Desktop Application** (`RTSP-VMS.exe`) and the interactive **NSIS Setup Wizard Installer** (`RTSP VMS_0.1.0_x64-setup.exe`, featuring install progress, directory selection, and Desktop/Start Menu shortcut choices):
+### Direct Release `.exe` Build (with Native D3D11 + GStreamer)
+```powershell
+npm.cmd --prefix frontend run build
+
+cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && set "PKG_CONFIG_PATH=C:\Users\admin\AppData\Local\Programs\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" && set "PATH=C:\Users\admin\AppData\Local\Programs\gstreamer\1.0\msvc_x86_64\bin;%PATH%" && cargo build --release -p rtsp_vms_desktop --target-dir target/desktop'
+```
+Run the built desktop `.exe` with GStreamer `bin` on `PATH`:
+```powershell
+$env:PATH = "C:\Users\admin\AppData\Local\Programs\gstreamer\1.0\msvc_x86_64\bin;$env:PATH"
+.\target\desktop\release\rtsp_vms_desktop.exe
+```
+
+### Packaged `.exe` & NSIS Setup Wizard Installer
+Build the **Tauri v2 Desktop Application** (`RTSP-VMS.exe`) and the interactive **NSIS Setup Wizard Installer** (`RTSP VMS_0.1.0_x64-setup.exe`, featuring install progress, directory selection, and Desktop/Start Menu shortcut choices):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package-installer.ps1
@@ -196,6 +220,7 @@ camera_app/
 │       │   ├── Layout.tsx             # Collapsible sidebar, status bar & navigation
 │       │   ├── WebRtcPlayer.tsx       # WHEP WebRTC player, stall watchdog & auto-recovery
 │       │   ├── CameraFormModal.tsx    # Add/Edit camera & live URL connection tester
+│       │   ├── CameraImportModal.tsx  # Bulk Excel (.xlsx) / CSV camera importer
 │       │   └── StatusBadge.tsx        # Connection/stream status pills
 │       ├── pages/
 │       │   ├── DashboardPage.tsx      # Fleet overview, group quick-launch & system usage
@@ -209,12 +234,14 @@ camera_app/
 │       │   └── websocket.ts           # Auto-reconnecting WebSocket client
 │       └── types/index.ts             # TypeScript API & WS definitions
 ├── src-tauri/
-│   ├── Cargo.toml                     # Tauri v2 desktop wrapper manifest
+│   ├── Cargo.toml                     # Tauri v2 desktop wrapper + GStreamer/Win32 D3D11 deps
 │   ├── build.rs                       # Tauri build script
 │   ├── tauri.conf.json                # Native window, resource bundling & NSIS config
 │   ├── capabilities/default.json      # Tauri v2 window permissions
 │   ├── icons/                         # Windows .ico & PNG app icons
-│   └── src/main.rs                    # Desktop bootstrap, DataDir routing & clean shutdown
+│   └── src/
+│       ├── main.rs                    # Desktop bootstrap, DataDir routing & clean shutdown
+│       └── native_player.rs           # Native D3D11 + GStreamer RTSP grid/fullscreen engine
 └── scripts/
     ├── start-backend.ps1              # Dev backend launcher
     ├── start-frontend.ps1             # Dev frontend launcher
@@ -258,6 +285,7 @@ cargo check -p rtsp_vms_desktop
 | `GET` | `/api/dashboard/stats` | Camera fleet summary statistics |
 | `GET` | `/api/cameras` | List cameras with group & status (`LEFT JOIN`) |
 | `POST` | `/api/cameras` | Add camera (encrypts password, auto-connects if enabled) |
+| `POST` | `/api/cameras/bulk` | Bulk import/update cameras & groups from Excel/CSV |
 | `POST` | `/api/cameras/test-url` | Test RTSP host/port reachability before saving |
 | `GET` | `/api/cameras/:id` | Get camera details |
 | `PUT` | `/api/cameras/:id` | Update camera (reloads or stops worker automatically) |
@@ -267,8 +295,10 @@ cargo check -p rtsp_vms_desktop
 | `POST` | `/api/cameras/:id/disconnect` | Disconnect camera worker & clean MediaMTX paths |
 | `GET` | `/api/cameras/:id/status` | Get current camera status record |
 | `GET` | `/api/streams` | List all streams with real-time MediaMTX metrics |
+| `GET` | `/api/streams/diagnostics` | Stream codec/resolution/FPS, substream compliance, CPU/RAM & session counts |
 | `POST` | `/api/streams/:id/start` | Start camera stream |
 | `POST` | `/api/streams/:id/stop` | Stop camera stream |
+| `POST` | `/api/streams/:id/reconnect` | Explicitly restart camera worker & MediaMTX ingestion |
 | `GET` | `/api/streams/:id/status` | Get stream status & metrics |
 | `POST` | `/api/streams/:id/whep` | WebRTC WHEP SDP offer (`?stream=main\|sub`, H.265 fallback on `400`) |
 | `PATCH` | `/api/streams/:id/whep/:session` | WebRTC WHEP trickle-ICE candidate update |

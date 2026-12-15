@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod native_player;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -163,6 +165,15 @@ fn main() {
     let rt_setup = rt.clone();
 
     let app = tauri::Builder::default()
+        .manage(native_player::NativePlayerState::new())
+        .invoke_handler(tauri::generate_handler![
+            native_player::is_native_playback_available,
+            native_player::update_native_grid,
+            native_player::set_viewport_rect,
+            native_player::set_native_visible,
+            native_player::set_fullscreen_slot,
+            native_player::get_native_playback_stats
+        ])
         .setup(move |app| {
             let handle = app.handle();
             let exe_dir = std::env::current_exe()
@@ -232,6 +243,9 @@ fn main() {
                 .center()
                 .build()?;
 
+            app.state::<native_player::NativePlayerState>()
+                .initialize(app.handle());
+
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -242,9 +256,12 @@ fn main() {
     let cleaned_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cleaned_up_exit = cleaned_up.clone();
 
-    app.run(move |_app_handle, event| {
+    app.run(move |app_handle, event| {
         if let RunEvent::Exit = event {
             if !cleaned_up_exit.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                app_handle
+                    .state::<native_player::NativePlayerState>()
+                    .shutdown();
                 if let Ok(mut guard) = server_shutdown.lock() {
                     if let Some(server) = guard.take() {
                         rt_shutdown.block_on(server.shutdown());

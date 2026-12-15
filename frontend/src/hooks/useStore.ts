@@ -127,11 +127,17 @@ export const useAppStore = create<AppStore>((set) => ({
   currentGridSize: 4,
   setGridSize: (size: GridSize) =>
     set((state) => {
+      const seen = new Set<string>();
       const newPositions = Array.from({ length: size }, (_, i) => {
         const existing = state.gridPositions.find((p: GridPosition) => p.slot === i);
+        let camId = existing ? existing.camera_id : null;
+        if (camId && seen.has(camId)) {
+          camId = null;
+        }
+        if (camId) seen.add(camId);
         return {
           slot: i,
-          camera_id: existing ? existing.camera_id : null,
+          camera_id: camId,
         };
       });
       return {
@@ -140,15 +146,31 @@ export const useAppStore = create<AppStore>((set) => ({
       };
     }),
   gridPositions: Array.from({ length: 4 }, (_, i) => ({ slot: i, camera_id: null })),
-  setGridPositions: (positions: GridPosition[]) => set({ gridPositions: positions }),
+  setGridPositions: (positions: GridPosition[]) =>
+    set(() => {
+      const seen = new Set<string>();
+      const deduped = positions.map((p) => {
+        if (p.camera_id && seen.has(p.camera_id)) {
+          return { ...p, camera_id: null };
+        }
+        if (p.camera_id) seen.add(p.camera_id);
+        return p;
+      });
+      return { gridPositions: deduped };
+    }),
   assignCameraToSlot: (slot: number, cameraId: string | null) =>
     set((state) => {
-      const exists = state.gridPositions.some((p: GridPosition) => p.slot === slot);
-      const updatedPositions = exists
+      const cleared = cameraId
         ? state.gridPositions.map((p: GridPosition) =>
+            p.camera_id === cameraId && p.slot !== slot ? { ...p, camera_id: null } : p
+          )
+        : state.gridPositions;
+      const exists = cleared.some((p: GridPosition) => p.slot === slot);
+      const updatedPositions = exists
+        ? cleared.map((p: GridPosition) =>
             p.slot === slot ? { ...p, camera_id: cameraId } : p
           )
-        : [...state.gridPositions, { slot, camera_id: cameraId }];
+        : [...cleared, { slot, camera_id: cameraId }];
       return { gridPositions: updatedPositions };
     }),
 

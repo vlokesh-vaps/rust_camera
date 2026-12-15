@@ -15,21 +15,17 @@ use tracing::{debug, error, info, warn};
 use crate::AppState;
 
 pub fn ws_routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/ws", get(ws_handler))
+    Router::new().route("/ws", get(ws_handler))
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut status_rx = state.ws_tx.subscribe();
-    
+
     info!("WebSocket client connected");
 
     // Ping interval to keep connection alive
