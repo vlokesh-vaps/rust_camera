@@ -173,6 +173,7 @@ Built on **SQLite** with `PRAGMA journal_mode=WAL;`, `PRAGMA synchronous=NORMAL;
 camera_app/
 ├── Cargo.toml                         # Root Cargo workspace (backend + src-tauri)
 ├── .env                               # Runtime environment variables
+├── run-app.bat                        # Interactive Windows launcher (web / desktop / dev / rebuild)
 ├── bin/
 │   ├── mediamtx.exe                   # MediaMTX RTSP/WebRTC server binary
 │   ├── ffmpeg.exe                     # Bundled FFmpeg for H.265→H.264 fallback
@@ -351,3 +352,33 @@ cargo check -p rtsp_vms_desktop
 | `GET` | `/api/system/health` | Backend & database health check |
 | `GET` | `/api/system/resources` | CPU, RAM, network I/O, and active stream counts |
 | `WS` | `/ws` | Real-time push (`CameraStatusUpdate`, `DashboardStats`, `SystemResources`, `CameraAdded`, `CameraRemoved`, `StreamStarted`, `StreamStopped`, `NvrStatusUpdate`, `NvrAdded`, `NvrRemoved`, `ChannelStatusUpdate`) |
+
+---
+
+## ⚡ One-Click Launcher (`run-app.bat`)
+
+Run one of these from `E:\V LOKESH\camera_app`:
+
+### Interactive Menu
+
+**CMD:**
+```bat
+cd /d "E:\V LOKESH\camera_app" && run-app.bat
+```
+
+**PowerShell:**
+```powershell
+Set-Location "E:\V LOKESH\camera_app"; .\run-app.bat
+```
+
+### Direct One-Line Commands
+
+| Action | Command (CMD / PowerShell) |
+|--------|----------------------------|
+| **Web App** (`http://127.0.0.1:8080`) | `.\run-app.bat web` |
+| **Desktop App** (Tauri + D3D11/GStreamer) | `.\run-app.bat desktop` |
+| **Dev Mode** (Backend + Vite `:5173`) | `.\run-app.bat dev` |
+| **Rebuild & Run Web App** (latest fixes) | `.\run-app.bat rebuild` |
+| **Rebuild & Run Desktop App** (latest fixes) | `.\run-app.bat rebuild-desktop` |
+
+*(You can also double-click [run-app.bat](run-app.bat) in File Explorer.)*
