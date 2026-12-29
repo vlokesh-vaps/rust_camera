@@ -40,6 +40,10 @@ export interface Camera {
   location: string | null;
   description: string | null;
   enabled: boolean;
+  nvr_id?: string | null;
+  nvr_vendor?: string | null;
+  nvr_model?: string | null;
+  channel_number?: number | null;
   status: CameraStatusInfo | null;
   created_at: string;
   updated_at: string;
@@ -267,5 +271,147 @@ export type WsMessage =
   | { type: 'CameraRemoved'; payload: { camera_id: string } }
   | { type: 'StreamStarted'; payload: { camera_id: string } }
   | { type: 'StreamStopped'; payload: { camera_id: string } }
+  | { type: 'NvrStatusUpdate'; payload: { nvr_id: string; status: string; error: string | null } }
+  | { type: 'NvrAdded'; payload: { nvr_id: string } }
+  | { type: 'NvrRemoved'; payload: { nvr_id: string } }
+  | {
+      type: 'ChannelStatusUpdate';
+      payload: {
+        channel_id: string;
+        nvr_id: string;
+        camera_id: string;
+        status: string;
+        error: string | null;
+      };
+    }
   | { type: 'Ping' }
   | { type: 'Pong' };
+
+// NVR types
+export type NvrVendor = 'panasonic' | 'hikvision' | 'cpplus' | 'generic_rtsp' | 'hls';
+
+export interface NvrProfile {
+  vendor: NvrVendor;
+  model: string;
+  description: string;
+  default_port: number;
+  channel_start_index: number;
+  main_url_template: string;
+  sub_url_template: string | null;
+  supported_models: string[];
+  notes: string;
+}
+
+export interface NvrDevice {
+  id: string;
+  vendor: NvrVendor;
+  model: string | null;
+  name: string;
+  ip_address: string;
+  rtsp_port: number;
+  username: string | null;
+  has_password: boolean;
+  channel_count: number;
+  channel_start_index: number;
+  main_url_template: string | null;
+  sub_url_template: string | null;
+  transport_protocol: 'tcp' | 'udp';
+  connection_status: string;
+  last_error: string | null;
+  last_connected_at: string | null;
+  active_channels: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateNvrRequest {
+  vendor: NvrVendor;
+  model?: string;
+  name: string;
+  ip_address: string;
+  rtsp_port?: number;
+  username?: string;
+  password?: string;
+  channel_count?: number;
+  channel_start_index?: number;
+  main_url_template?: string;
+  sub_url_template?: string;
+  transport_protocol?: 'tcp' | 'udp';
+  auto_create_channels?: boolean;
+}
+
+export interface UpdateNvrRequest extends Partial<CreateNvrRequest> {}
+
+export interface TestNvrConfigRequest {
+  vendor: NvrVendor;
+  model?: string;
+  ip_address: string;
+  rtsp_port?: number;
+  username?: string;
+  password?: string;
+  channel_number?: number;
+  channel_start_index?: number;
+  main_url_template?: string;
+  sub_url_template?: string;
+  transport_protocol?: 'tcp' | 'udp';
+}
+
+export interface NvrTestResult {
+  success: boolean;
+  tcp_reachable: boolean;
+  rtsp_authenticated: boolean;
+  latency_ms: number | null;
+  tested_url: string;
+  error: string | null;
+}
+
+export interface NvrChannel {
+  id: string;
+  nvr_id: string;
+  camera_id: string;
+  nvr_name: string | null;
+  vendor: string | null;
+  model: string | null;
+  channel_number: number;
+  camera_name: string;
+  main_stream_url: string;
+  sub_stream_url: string | null;
+  codec: string | null;
+  resolution: string | null;
+  fps: number | null;
+  enabled: boolean;
+  connection_status: string;
+  group_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateChannelRequest {
+  channel_number: number;
+  camera_name?: string;
+  main_stream_url?: string;
+  sub_stream_url?: string;
+  group_id?: string;
+  enabled?: boolean;
+}
+
+export interface UpdateChannelRequest {
+  channel_number?: number;
+  camera_name?: string;
+  main_stream_url?: string;
+  sub_stream_url?: string;
+  group_id?: string;
+  enabled?: boolean;
+}
+
+export interface DuplicateStreamGroup {
+  normalized_url: string;
+  count: number;
+  channels: {
+    channel_id: string;
+    nvr_id: string;
+    camera_id: string;
+    camera_name: string;
+    channel_number: number;
+  }[];
+}

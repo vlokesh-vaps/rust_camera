@@ -40,11 +40,18 @@ export default function CameraFormModal({ camera, groups, onClose, onSuccess }: 
     const errs: Record<string, string> = {};
     if (!form.name.trim()) errs.name = 'Name is required';
     if (!form.ip_address.trim()) errs.ip_address = 'IP address is required';
-    if (!form.rtsp_url.trim()) errs.rtsp_url = 'RTSP URL is required';
-    else if (!form.rtsp_url.startsWith('rtsp://') && !form.rtsp_url.startsWith('rtsps://')) {
-      errs.rtsp_url = 'Must start with rtsp:// or rtsps://';
+    const trimmedUrl = form.rtsp_url.trim().toLowerCase();
+    if (!form.rtsp_url.trim()) errs.rtsp_url = 'Stream URL is required';
+    else if (
+      !trimmedUrl.startsWith('rtsp://') &&
+      !trimmedUrl.startsWith('rtsps://') &&
+      !trimmedUrl.startsWith('http://') &&
+      !trimmedUrl.startsWith('https://')
+    ) {
+      errs.rtsp_url = 'Must start with rtsp://, rtsps://, http://, or https:// (HLS)';
     }
-    if (form.rtsp_port < 1 || form.rtsp_port > 65535) errs.rtsp_port = 'Invalid port';
+    const portNum = Number(form.rtsp_port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) errs.rtsp_port = 'Port must be 1-65535';
     setErrors(errs);
     return Object.keys(errs).length === 0;
   };
@@ -86,16 +93,16 @@ export default function CameraFormModal({ camera, groups, onClose, onSuccess }: 
   const mutation = useMutation({
     mutationFn: async () => {
       const payload = {
-        name: form.name,
-        ip_address: form.ip_address,
-        rtsp_port: form.rtsp_port,
-        rtsp_url: form.rtsp_url,
+        name: form.name.trim(),
+        ip_address: form.ip_address.trim(),
+        rtsp_port: Number(form.rtsp_port),
+        rtsp_url: form.rtsp_url.trim(),
         username: form.username || undefined,
         password: form.password || undefined,
         group_id: form.group_id || undefined,
         transport_protocol: form.transport_protocol,
-        main_stream_url: form.main_stream_url || undefined,
-        sub_stream_url: form.sub_stream_url || undefined,
+        main_stream_url: form.main_stream_url.trim() || undefined,
+        sub_stream_url: form.sub_stream_url.trim() || undefined,
         location: form.location || undefined,
         description: form.description || undefined,
         enabled: form.enabled,
@@ -121,7 +128,13 @@ export default function CameraFormModal({ camera, groups, onClose, onSuccess }: 
   };
 
   const set = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
-    setForm((f) => ({ ...f, [key]: e.target.type === 'checkbox' ? (e.target as HTMLInputElement).checked : e.target.value }));
+    const rawValue =
+      e.target.type === 'checkbox'
+        ? (e.target as HTMLInputElement).checked
+        : key === 'rtsp_port'
+        ? Number(e.target.value)
+        : e.target.value;
+    setForm((f) => ({ ...f, [key]: rawValue }));
     if (errors[key]) setErrors((prev) => { const n = { ...prev }; delete n[key]; return n; });
   };
 
@@ -151,14 +164,15 @@ export default function CameraFormModal({ camera, groups, onClose, onSuccess }: 
 
               <div className="form-group">
                 <label className="label">RTSP Port</label>
-                <input className="input font-mono" type="number" min="1" max="65535" value={form.rtsp_port} onChange={set('rtsp_port')} />
+                <input className={`input font-mono ${errors.rtsp_port ? 'border-red-500' : ''}`} type="number" min="1" max="65535" value={form.rtsp_port} onChange={set('rtsp_port')} />
+                {errors.rtsp_port && <p className="text-xs text-red-500">{errors.rtsp_port}</p>}
               </div>
             </div>
 
             {/* RTSP URL */}
             <div className="form-group">
-              <label className="label">RTSP URL *</label>
-              <input className={`input font-mono text-xs ${errors.rtsp_url ? 'border-red-500' : ''}`} placeholder="rtsp://username:password@192.168.1.100:554/stream1" value={form.rtsp_url} onChange={set('rtsp_url')} />
+              <label className="label">Stream URL (RTSP / HLS .m3u8) *</label>
+              <input className={`input font-mono text-xs ${errors.rtsp_url ? 'border-red-500' : ''}`} placeholder="rtsp://user:pass@192.168.1.100:554/stream1 or http://.../index.m3u8" value={form.rtsp_url} onChange={set('rtsp_url')} />
               {errors.rtsp_url && <p className="text-xs text-red-500">{errors.rtsp_url}</p>}
               <p className="text-xs text-surface-400 mt-1">Credentials in URL take precedence. Use the fields below as an alternative.</p>
             </div>

@@ -9,7 +9,18 @@ const handlers = new Set<MessageHandler>();
 let reconnectDelay = 1000;
 
 function connectWebSocket() {
-  if (wsInstance && wsInstance.readyState === WebSocket.OPEN) return;
+  if (
+    wsInstance &&
+    (wsInstance.readyState === WebSocket.OPEN ||
+      wsInstance.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
+  if (reconnectTimeout) {
+    clearTimeout(reconnectTimeout);
+    reconnectTimeout = null;
+  }
 
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${window.location.host}/ws`;
@@ -24,14 +35,24 @@ function connectWebSocket() {
   wsInstance.onmessage = (event) => {
     try {
       const msg: WsMessage = JSON.parse(event.data);
-      handlers.forEach((h) => h(msg));
+      handlers.forEach((h) => {
+        try {
+          h(msg);
+        } catch (err) {
+          console.error('[WS] Message handler error:', err);
+        }
+      });
     } catch {}
   };
 
   wsInstance.onclose = () => {
     console.log('[WS] Disconnected, reconnecting in', reconnectDelay, 'ms');
     wsInstance = null;
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+    }
     reconnectTimeout = setTimeout(() => {
+      reconnectTimeout = null;
       reconnectDelay = Math.min(reconnectDelay * 2, 30000);
       connectWebSocket();
     }, reconnectDelay);

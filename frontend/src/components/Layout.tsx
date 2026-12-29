@@ -3,6 +3,7 @@ import { Outlet, NavLink, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard,
   Camera,
+  Server,
   FolderOpen,
   Monitor,
   Settings,
@@ -22,6 +23,7 @@ import LiveViewPage from '../pages/LiveViewPage';
 const navItems = [
   { to: '/dashboard', icon: LayoutDashboard, label: 'Dashboard', badge: null },
   { to: '/cameras', icon: Camera, label: 'Cameras', badge: 'fleet' },
+  { to: '/nvrs', icon: Server, label: 'NVRs', badge: null },
   { to: '/groups', icon: FolderOpen, label: 'Groups', badge: null },
   { to: '/live', icon: Monitor, label: 'Live Matrix', badge: 'live' },
   { to: '/settings', icon: Settings, label: 'Settings', badge: null },

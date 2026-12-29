@@ -55,26 +55,35 @@ pub async fn create_pool(database_url: &str) -> Result<SqlitePool> {
 }
 
 /// Helper to parse a SQL script into individual executable statements,
-/// properly ignoring comments (-- ...) so statements preceded by comments are never skipped.
+/// properly ignoring `--` comments outside single-quoted string literals
+/// and avoiding splits on semicolons inside quotes.
 pub fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
+    let mut in_single_quote = false;
 
     for line in sql.lines() {
-        let trimmed_line = line.trim();
-        // Skip comment-only lines
-        if trimmed_line.starts_with("--") {
-            continue;
-        }
-        // Remove trailing comment on the same line if any
-        let effective_line = if let Some(idx) = line.find("--") {
-            &line[..idx]
-        } else {
-            line
-        };
-
-        for ch in effective_line.chars() {
-            if ch == ';' {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if in_single_quote {
+                current.push(ch);
+                if ch == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        current.push(chars[i + 1]);
+                        i += 1;
+                    } else {
+                        in_single_quote = false;
+                    }
+                }
+            } else if ch == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+                // Rest of line is a SQL comment
+                break;
+            } else if ch == '\'' {
+                in_single_quote = true;
+                current.push(ch);
+            } else if ch == ';' {
                 let trimmed = current.trim();
                 if !trimmed.is_empty() {
                     statements.push(trimmed.to_string());
@@ -83,6 +92,7 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             } else {
                 current.push(ch);
             }
+            i += 1;
         }
         current.push('\n');
     }
@@ -110,6 +120,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     let migrations: Vec<(&str, &str)> = vec![
         ("001_initial", include_str!("../../migrations/001_initial.sql")),
         ("002_ensure_schema", include_str!("../../migrations/002_ensure_schema.sql")),
+        ("003_nvr_integration", include_str!("../../migrations/003_nvr_integration.sql")),
     ];
 
     for (version, sql) in migrations {
@@ -123,10 +134,11 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
 
         if applied.is_none() {
             tracing::info!("Applying database migration: {}", version);
+            let mut tx = pool.begin().await?;
             let statements = split_sql_statements(sql);
             for statement in statements {
                 sqlx::query(&statement)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| anyhow!("Failed executing statement in migration {}: {}\nStatement: {}", version, e, statement))?;
             }
@@ -135,9 +147,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
                 "INSERT INTO _schema_migrations (version, applied_at) VALUES (?, datetime('now'))"
             )
             .bind(version)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
+            tx.commit().await?;
             tracing::info!("Successfully applied migration: {}", version);
         } else {
             tracing::debug!("Migration {} already applied, skipping", version);
@@ -160,6 +173,8 @@ pub async fn validate_schema(pool: &SqlitePool) -> Result<()> {
         "camera_status",
         "camera_settings",
         "grid_layouts",
+        "nvrs",
+        "nvr_channels",
     ];
 
     for table in &required_tables {
@@ -175,16 +190,16 @@ pub async fn validate_schema(pool: &SqlitePool) -> Result<()> {
         }
     }
 
-    // Check required indexes
+    // Check required indexes and recreate if missing
     let required_indexes = [
-        "idx_cameras_group_id",
-        "idx_cameras_enabled",
-        "idx_camera_status_camera_id",
-        "idx_camera_status_connection",
-        "idx_camera_settings_camera_id",
+        ("idx_cameras_group_id", "CREATE INDEX IF NOT EXISTS idx_cameras_group_id ON cameras(group_id)"),
+        ("idx_cameras_enabled", "CREATE INDEX IF NOT EXISTS idx_cameras_enabled ON cameras(enabled)"),
+        ("idx_camera_status_camera_id", "CREATE INDEX IF NOT EXISTS idx_camera_status_camera_id ON camera_status(camera_id)"),
+        ("idx_camera_status_connection", "CREATE INDEX IF NOT EXISTS idx_camera_status_connection ON camera_status(connection_status)"),
+        ("idx_camera_settings_camera_id", "CREATE INDEX IF NOT EXISTS idx_camera_settings_camera_id ON camera_settings(camera_id)"),
     ];
 
-    for index in &required_indexes {
+    for (index, ddl) in &required_indexes {
         let exists: Option<(String,)> = sqlx::query_as(
             "SELECT name FROM sqlite_master WHERE type='index' AND name=?"
         )
@@ -194,6 +209,7 @@ pub async fn validate_schema(pool: &SqlitePool) -> Result<()> {
 
         if exists.is_none() {
             tracing::warn!("Schema validation note: index '{}' not found, creating...", index);
+            sqlx::query(ddl).execute(pool).await?;
         }
     }
 

@@ -66,6 +66,13 @@ async fn save_default_layout_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SaveGridLayoutRequest>,
 ) -> impl IntoResponse {
+    if !(1..=256).contains(&req.grid_size) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<()>::error("grid_size must be between 1 and 256")),
+        )
+            .into_response();
+    }
     let positions_json = match serde_json::to_string(&req.camera_positions) {
         Ok(s) => s,
         Err(e) => {

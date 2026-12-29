@@ -1,5 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useNavigate, Link } from 'react-router-dom';
 import {
   Camera,
   Wifi,
@@ -25,6 +25,7 @@ import type { CameraGroup, Camera as CameraType } from '../types';
 
 export default function DashboardPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { stats, setStats, resources, setSelectedGroupId } = useAppStore();
   const [sidebarTab, setSidebarTab] = useState<'groups' | 'cameras'>('groups');
   const [cameraSearch, setCameraSearch] = useState('');
@@ -134,7 +135,12 @@ export default function DashboardPage() {
           </div>
           <button
             className="btn-secondary btn-sm"
-            onClick={() => window.location.reload()}
+            onClick={() => {
+              queryClient.invalidateQueries({ queryKey: ['dashboard-stats'] });
+              queryClient.invalidateQueries({ queryKey: ['system-resources'] });
+              queryClient.invalidateQueries({ queryKey: ['groups'] });
+              queryClient.invalidateQueries({ queryKey: ['cameras'] });
+            }}
           >
             <RefreshCw size={14} />
             Refresh
@@ -241,18 +247,18 @@ export default function DashboardPage() {
               </div>
               <div className="card-body">
                 <div className="flex flex-wrap gap-3">
-                  <a href="/cameras" className="btn-primary">
+                  <Link to="/cameras" className="btn-primary">
                     <Camera size={16} />
                     Manage Cameras
-                  </a>
-                  <a href="/live" className="btn-secondary">
+                  </Link>
+                  <Link to="/live" className="btn-secondary">
                     <Activity size={16} />
                     Live View Fleet
-                  </a>
-                  <a href="/groups" className="btn-secondary">
+                  </Link>
+                  <Link to="/groups" className="btn-secondary">
                     <FolderOpen size={16} />
                     Manage Groups
-                  </a>
+                  </Link>
                 </div>
               </div>
             </div>

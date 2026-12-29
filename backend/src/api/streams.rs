@@ -38,6 +38,8 @@ pub fn stream_routes() -> Router<Arc<AppState>> {
         // WebRTC Live Distribution (WHEP Protocol)
         .route("/:camera_id/whep", post(whep_offer_handler))
         .route("/:camera_id/whep/:session_id", patch(whep_patch_handler).delete(whep_delete_handler))
+        // HLS Live Distribution (MediaMTX :8888 Proxy)
+        .route("/:camera_id/hls/*asset", get(hls_proxy_handler))
 }
 
 #[derive(Debug, Serialize)]
@@ -709,10 +711,51 @@ async fn whep_offer_handler(
             }
         }
         Err(e) => {
-            tracing::error!(camera_id = %camera_id, profile = %profile, error = %e, "MediaMTX WHEP negotiation failed");
-            (StatusCode::BAD_GATEWAY, format!("MediaMTX WHEP negotiation failed: {}", e)).into_response()
+            state.camera_manager.clear_cached_whep_path_for_profile(&camera_id, profile);
+            let msg = e.to_string();
+            tracing::error!(camera_id = %camera_id, profile = %profile, error = %msg, "MediaMTX WHEP negotiation failed");
+            let status = if msg.contains("timed out") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, format!("MediaMTX WHEP negotiation failed: {}", msg)).into_response()
         }
     }
+}
+
+fn is_allowed_camera_path(camera_id: &str, candidate: &str) -> bool {
+    candidate == format!("cam_{}_main", camera_id)
+        || candidate == format!("cam_{}_sub", camera_id)
+        || candidate == format!("cam_{}_h264", camera_id)
+        || candidate == format!("cam_{}_sub_h264", camera_id)
+}
+
+fn is_safe_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.contains("..")
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('?')
+        && !seg.contains('#')
+        && !seg.contains('%')
+        && !seg.chars().any(|c| c.is_control())
+}
+
+fn is_safe_hls_asset(asset: &str) -> bool {
+    let trimmed = asset.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('%')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    trimmed
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// WebRTC WHEP PATCH endpoint for ICE candidate updates
@@ -722,7 +765,13 @@ async fn whep_patch_handler(
     State(state): State<Arc<AppState>>,
     body: String,
 ) -> Response {
+    if !is_safe_path_segment(&session_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid session_id").into_response();
+    }
     if let Some(ref exact_path) = query.path {
+        if !is_allowed_camera_path(&camera_id, exact_path) {
+            return (StatusCode::BAD_REQUEST, "Invalid stream path for camera").into_response();
+        }
         let _ = state.camera_manager.mediamtx().whep_patch(exact_path, &session_id, &body).await;
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -752,6 +801,9 @@ async fn whep_delete_handler(
     Query(query): Query<WhepQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
+    if !is_safe_path_segment(&session_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid session_id").into_response();
+    }
     tracing::info!(
         camera_id = %camera_id,
         session_id = %session_id,
@@ -759,6 +811,9 @@ async fn whep_delete_handler(
         "WHEP playback session deleted"
     );
     if let Some(ref exact_path) = query.path {
+        if !is_allowed_camera_path(&camera_id, exact_path) {
+            return (StatusCode::BAD_REQUEST, "Invalid stream path for camera").into_response();
+        }
         let _ = state.camera_manager.mediamtx().whep_delete(exact_path, &session_id).await;
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -776,6 +831,88 @@ async fn whep_delete_handler(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// HLS Live Distribution Proxy (forwards MediaMTX :8888 playlists & segments)
+async fn hls_proxy_handler(
+    Path((camera_id, asset)): Path<(String, String)>,
+    Query(query): Query<WhepQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let clean_asset = asset.trim_start_matches('/');
+    if !is_safe_hls_asset(clean_asset) {
+        return (StatusCode::BAD_REQUEST, "Invalid HLS asset path").into_response();
+    }
+
+    let profile = query.stream.as_deref().unwrap_or("sub");
+    let metrics = state.camera_manager.get_camera_metrics(&camera_id);
+    let has_sub = metrics.as_ref().map(|m| m.has_sub_stream);
+    let sub_ready = metrics.as_ref().map(|m| m.sub_ready);
+    let main_ready = metrics.as_ref().map(|m| m.main_ready);
+    let main_codec = metrics.as_ref().and_then(|m| m.main_codec.as_deref());
+    let sub_codec = metrics.as_ref().and_then(|m| m.sub_codec.as_deref());
+
+    let (primary_path, _, _) = select_whep_paths(
+        &camera_id,
+        profile,
+        has_sub,
+        sub_ready,
+        main_ready,
+        sub_codec,
+        main_codec,
+    );
+
+    let path_name = match query.path.as_deref() {
+        Some(p) => {
+            if !is_allowed_camera_path(&camera_id, p) {
+                return (StatusCode::BAD_REQUEST, "Invalid stream path for camera").into_response();
+            }
+            p
+        }
+        None => &primary_path,
+    };
+
+    match state
+        .camera_manager
+        .mediamtx()
+        .fetch_hls_asset(path_name, clean_asset, None)
+        .await
+    {
+        Ok((status, content_type, body)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            Response::builder()
+                .status(code)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::from(body))
+                .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "HLS response error").into_response())
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("MediaMTX HLS proxy failed: {}", e),
+        )
+            .into_response(),
+    }
+}
+
+fn resolve_ffmpeg_binary() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for rel in ["bin/ffmpeg.exe", "ffmpeg.exe", "resources/bin/ffmpeg.exe"] {
+                let p = parent.join(rel);
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+    }
+    for rel in ["bin/ffmpeg.exe", "../bin/ffmpeg.exe"] {
+        let p = std::path::PathBuf::from(rel);
+        if p.exists() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from("ffmpeg")
+}
+
 /// Streams live video converted to multipart MJPEG for optional debugging.
 async fn live_stream_handler(
     Path(camera_id): Path<String>,
@@ -790,11 +927,17 @@ async fn live_stream_handler(
         state.encryption.decrypt(enc).ok()
     });
 
-    let local_rtsp = format!("rtsp://127.0.0.1:8554/cam_{}_sub", camera_id);
+    let metrics = state.camera_manager.get_camera_metrics(&camera_id);
     let camera_rtsp = build_rtsp_url_with_auth(&camera.rtsp_url, &camera.username, &password);
 
-    let rtsp_source = if state.camera_manager.get_camera_metrics(&camera_id).map(|m| m.is_ready).unwrap_or(false) {
-        local_rtsp
+    let rtsp_source = if let Some(ref m) = metrics {
+        if m.sub_ready {
+            format!("rtsp://127.0.0.1:8554/cam_{}_sub", camera_id)
+        } else if m.main_ready {
+            format!("rtsp://127.0.0.1:8554/cam_{}_main", camera_id)
+        } else {
+            camera_rtsp
+        }
     } else {
         camera_rtsp
     };
@@ -802,26 +945,35 @@ async fn live_stream_handler(
     let transport = if camera.transport_protocol.to_lowercase() == "udp" { "udp" } else { "tcp" };
     tracing::info!("Starting MJPEG transcode for camera {} from {}", camera_id, crate::security::sanitize_rtsp_url(&rtsp_source));
 
-    let mut child = match Command::new("ffmpeg")
-        .args(&[
-            "-rtsp_transport", transport,
-            "-fflags", "nobuffer+discardcorrupt",
-            "-flags", "low_delay",
-            "-err_detect", "ignore_err",
-            "-analyzeduration", "1500000",
-            "-probesize", "1500000",
-            "-i", &rtsp_source,
-            "-an",
-            "-c:v", "mjpeg",
-            "-q:v", "5",
-            "-r", "15",
-            "-f", "mpjpeg",
-            "-boundary_tag", "ffmpeg",
-            "-",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    let ffmpeg_bin = resolve_ffmpeg_binary();
+    let mut cmd = Command::new(&ffmpeg_bin);
+    cmd.args([
+        "-rtsp_transport", transport,
+        "-fflags", "nobuffer+discardcorrupt",
+        "-flags", "low_delay",
+        "-err_detect", "ignore_err",
+        "-analyzeduration", "1500000",
+        "-probesize", "1500000",
+        "-i", &rtsp_source,
+        "-an",
+        "-c:v", "mjpeg",
+        "-q:v", "5",
+        "-r", "15",
+        "-f", "mpjpeg",
+        "-boundary_tag", "ffmpeg",
+        "-",
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn()
     {
         Ok(c) => c,
         Err(e) => {
@@ -926,5 +1078,57 @@ mod tests {
         let (primary, fallback, _) = select_whep_paths("cam1", "sub", Some(true), None, Some(true), None, None);
         assert_eq!(primary, "cam_cam1_sub");
         assert_eq!(fallback, "cam_cam1_main");
+    }
+
+    #[tokio::test]
+    async fn test_hls_proxy_fetches_m3u8_from_mock_mediamtx() {
+        use axum::{routing::get, Router};
+        use crate::camera::MediaMtxClient;
+
+        let mock = Router::new().route(
+            "/cam_cam1_sub/index.m3u8",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                    "#EXTM3U\n#EXT-X-VERSION:3\n",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let client = MediaMtxClient::with_hls("127.0.0.1:9997", "127.0.0.1:8889", &addr);
+        let (status, ct, body) = client
+            .fetch_hls_asset("cam_cam1_sub", "index.m3u8", None)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(ct.contains("mpegurl"));
+        assert!(String::from_utf8_lossy(&body).contains("#EXTM3U"));
+    }
+
+    #[test]
+    fn test_stream_path_and_asset_validation() {
+        assert!(is_allowed_camera_path("abc", "cam_abc_main"));
+        assert!(is_allowed_camera_path("abc", "cam_abc_sub"));
+        assert!(is_allowed_camera_path("abc", "cam_abc_h264"));
+        assert!(is_allowed_camera_path("abc", "cam_abc_sub_h264"));
+        assert!(!is_allowed_camera_path("abc", "cam_other_main"));
+        assert!(!is_allowed_camera_path("abc", "../v3/paths/list"));
+
+        assert!(is_safe_path_segment("sess-123_abc"));
+        assert!(!is_safe_path_segment(""));
+        assert!(!is_safe_path_segment("../admin"));
+        assert!(!is_safe_path_segment("a/b"));
+        assert!(!is_safe_path_segment("a?b=1"));
+
+        assert!(is_safe_hls_asset("index.m3u8"));
+        assert!(is_safe_hls_asset("video1_part0.mp4"));
+        assert!(!is_safe_hls_asset("../secret.m3u8"));
+        assert!(!is_safe_hls_asset("a/../../b"));
+        assert!(!is_safe_hls_asset("index.m3u8?foo=bar"));
     }
 }

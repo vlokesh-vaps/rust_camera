@@ -6,6 +6,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import { streamApi } from '../services/api';
+import HlsPlayer from './HlsPlayer';
 
 export interface PlayerTelemetry {
   cameraId: string;
@@ -163,6 +164,7 @@ export default function WebRtcPlayer({
   const isOnlineRef = useRef<boolean>(isOnline);
   isOnlineRef.current = isOnline;
   const isCompactRef = useRef<boolean>(isCompact);
+  const [hlsMode, setHlsMode] = useState<boolean>(false);
   isCompactRef.current = isCompact;
   const isNanoRef = useRef<boolean>(isNano);
   isNanoRef.current = isNano;
@@ -418,7 +420,7 @@ export default function WebRtcPlayer({
       const pendingCandidates: RTCIceCandidate[] = [];
 
       pc.onicecandidate = (event) => {
-        if (!event.candidate || attemptIdRef.current !== currentAttempt) return;
+        if (!event.candidate || !event.candidate.candidate || attemptIdRef.current !== currentAttempt) return;
         if (sessionUrlRef.current) {
           fetch(sessionUrlRef.current, {
             method: 'PATCH',
@@ -736,8 +738,15 @@ export default function WebRtcPlayer({
 
   connectWebRtcRef.current = connectWebRtc;
 
-  // Staggered connection on mount / profile switch / active activation
+  // Staggered connection on mount / profile switch / active activation.
+  // Tear down WebRTC immediately when switching to HLS fallback mode so both
+  // engines never compete for bandwidth, CPU, or WHEP sessions.
   useEffect(() => {
+    if (hlsMode) {
+      cleanupWebRtc();
+      return;
+    }
+
     if (isActive && isEnabled) {
       const slotIdx = slotNumberRef.current ? slotNumberRef.current - 1 : 0;
       const stagger = Math.min(slotIdx * 35, 3500);
@@ -760,7 +769,7 @@ export default function WebRtcPlayer({
     return () => {
       cleanupWebRtc();
     };
-  }, [cameraId, streamProfile, isActive, isEnabled, connectWebRtc, cleanupWebRtc]);
+  }, [cameraId, streamProfile, isActive, isEnabled, hlsMode, connectWebRtc, cleanupWebRtc]);
 
   // Resume playback immediately when returning to the Live Matrix view
   useEffect(() => {
@@ -803,7 +812,11 @@ export default function WebRtcPlayer({
 
   return (
     <div className="relative w-full h-full bg-black flex items-center justify-center overflow-hidden select-none group/cell">
-      <video
+      {hlsMode ? (
+        <HlsPlayer cameraId={cameraId} streamProfile={streamProfile} />
+      ) : (
+        <>
+          <video
         ref={videoRef}
         autoPlay
         playsInline
@@ -903,21 +916,41 @@ export default function WebRtcPlayer({
             </p>
           )}
           {isEnabled && (
-            <button
-              type="button"
-              className={`btn-secondary btn-sm ${
-                isNano
-                  ? 'text-[7px] py-0 px-1'
-                  : isUltraCompact
-                  ? 'text-[8px] py-0 px-1.5'
-                  : 'text-[10px] py-0.5 px-2.5'
-              } mt-0.5`}
-              onClick={handleManualReconnect}
-            >
-              <RefreshCw size={isNano ? 7 : 9} className="mr-0.5 inline" /> Retry Now
-            </button>
+            <div className="flex items-center gap-1 mt-0.5">
+              <button
+                type="button"
+                className={`btn-secondary btn-sm ${
+                  isNano
+                    ? 'text-[7px] py-0 px-1'
+                    : isUltraCompact
+                    ? 'text-[8px] py-0 px-1.5'
+                    : 'text-[10px] py-0.5 px-2.5'
+                }`}
+                onClick={handleManualReconnect}
+              >
+                <RefreshCw size={isNano ? 7 : 9} className="mr-0.5 inline" /> Retry Now
+              </button>
+              <button
+                type="button"
+                className={`btn-secondary btn-sm ${
+                  isNano
+                    ? 'text-[7px] py-0 px-1'
+                    : isUltraCompact
+                    ? 'text-[8px] py-0 px-1.5'
+                    : 'text-[10px] py-0.5 px-2'
+                }`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHlsMode(true);
+                }}
+              >
+                HLS
+              </button>
+            </div>
           )}
         </div>
+      )}
+        </>
       )}
 
       {/* Top Controls Overlay */}
@@ -971,6 +1004,26 @@ export default function WebRtcPlayer({
         </div>
 
         <div className="flex items-center gap-1 flex-shrink-0">
+          {!isNano && (
+            <button
+              type="button"
+              className={`${
+                isUltraCompact ? 'text-[8px] px-1 py-0' : 'text-[9px] px-1.5 py-0.5'
+              } rounded font-mono font-bold uppercase transition-colors flex-shrink-0 ${
+                hlsMode
+                  ? 'bg-emerald-600 text-white shadow'
+                  : 'bg-zinc-850/90 text-zinc-300 hover:bg-zinc-700'
+              }`}
+              title={hlsMode ? 'Switch back to WebRTC (WHEP)' : 'Switch to HLS (.m3u8) playback'}
+              onClick={(e) => {
+                e.stopPropagation();
+                setHlsMode((v) => !v);
+              }}
+            >
+              {hlsMode ? 'HLS' : 'RTC'}
+            </button>
+          )}
+
           {onToggleFullscreen && (
             <button
               type="button"

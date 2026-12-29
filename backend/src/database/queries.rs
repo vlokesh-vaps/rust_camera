@@ -78,17 +78,20 @@ pub async fn update_group(pool: &SqlitePool, id: &str, req: &UpdateGroupRequest)
 }
 
 pub async fn delete_group(pool: &SqlitePool, id: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+
     // Move cameras to no group before deleting
     sqlx::query("UPDATE cameras SET group_id = NULL WHERE group_id = ?")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
     let result = sqlx::query("DELETE FROM camera_groups WHERE id = ?")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -112,6 +115,8 @@ pub async fn create_camera(
     let transport = req.transport_protocol.clone().unwrap_or_else(|| "tcp".to_string());
     let enabled = if req.enabled.unwrap_or(true) { 1i64 } else { 0i64 };
 
+    let mut tx = pool.begin().await?;
+
     sqlx::query(
         "INSERT INTO cameras (id, name, ip_address, rtsp_port, rtsp_url, username, password_encrypted,
          group_id, transport_protocol, main_stream_url, sub_stream_url, location, description, enabled,
@@ -134,7 +139,7 @@ pub async fn create_camera(
     .bind(enabled)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     // Create initial status record
@@ -146,7 +151,7 @@ pub async fn create_camera(
     .bind(&status_id)
     .bind(&id)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     // Create default settings
@@ -160,8 +165,10 @@ pub async fn create_camera(
     .bind(&id)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     get_camera(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("Failed to retrieve created camera"))
 }
@@ -170,7 +177,7 @@ pub async fn get_camera(pool: &SqlitePool, id: &str) -> Result<Option<Camera>> {
     let camera = sqlx::query_as::<_, Camera>(
         "SELECT id, name, ip_address, rtsp_port, rtsp_url, username, password_encrypted,
          group_id, transport_protocol, main_stream_url, sub_stream_url, location, description, 
-         enabled, created_at, updated_at
+         enabled, nvr_id, nvr_vendor, nvr_model, channel_number, created_at, updated_at
          FROM cameras WHERE id = ?"
     )
     .bind(id)
@@ -183,7 +190,7 @@ pub async fn list_cameras(pool: &SqlitePool) -> Result<Vec<Camera>> {
     let cameras = sqlx::query_as::<_, Camera>(
         "SELECT id, name, ip_address, rtsp_port, rtsp_url, username, password_encrypted,
          group_id, transport_protocol, main_stream_url, sub_stream_url, location, description,
-         enabled, created_at, updated_at
+         enabled, nvr_id, nvr_vendor, nvr_model, channel_number, created_at, updated_at
          FROM cameras ORDER BY name"
     )
     .fetch_all(pool)
@@ -208,6 +215,10 @@ pub struct CameraJoinedRow {
     pub location: Option<String>,
     pub description: Option<String>,
     pub enabled: i64,
+    pub nvr_id: Option<String>,
+    pub nvr_vendor: Option<String>,
+    pub nvr_model: Option<String>,
+    pub channel_number: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
     pub connection_status: Option<String>,
@@ -223,7 +234,8 @@ pub async fn list_cameras_with_details(pool: &SqlitePool) -> Result<Vec<CameraJo
     let rows = sqlx::query_as::<_, CameraJoinedRow>(
         "SELECT c.id, c.name, c.ip_address, c.rtsp_port, c.rtsp_url, c.username, c.password_encrypted,
                 c.group_id, g.group_name, c.transport_protocol, c.main_stream_url, c.sub_stream_url,
-                c.location, c.description, c.enabled, c.created_at, c.updated_at,
+                c.location, c.description, c.enabled, c.nvr_id, c.nvr_vendor, c.nvr_model, c.channel_number,
+                c.created_at, c.updated_at,
                 s.connection_status, s.stream_status, s.last_connected_at, s.last_error,
                 s.reconnect_count, s.updated_at AS status_updated_at
          FROM cameras c
@@ -240,7 +252,7 @@ pub async fn list_cameras_by_group(pool: &SqlitePool, group_id: &str) -> Result<
     let cameras = sqlx::query_as::<_, Camera>(
         "SELECT id, name, ip_address, rtsp_port, rtsp_url, username, password_encrypted,
          group_id, transport_protocol, main_stream_url, sub_stream_url, location, description,
-         enabled, created_at, updated_at
+         enabled, nvr_id, nvr_vendor, nvr_model, channel_number, created_at, updated_at
          FROM cameras WHERE group_id = ? ORDER BY name"
     )
     .bind(group_id)
@@ -610,13 +622,44 @@ pub async fn bulk_create_cameras(
             continue;
         }
 
-        if rtsp.is_empty() || url::Url::parse(rtsp).is_err() {
+        if rtsp.is_empty() || crate::security::validate_stream_url_format(rtsp).is_err() {
             errors.push(BulkRowError {
                 row: row_num,
                 name: name.to_string(),
-                error: "Invalid RTSP URL format".to_string(),
+                error: "Invalid stream URL format (expected rtsp://, rtsps://, http://, or https://)".to_string(),
             });
             continue;
+        }
+
+        if let Some(ref main_u) = item.main_stream_url {
+            if !main_u.trim().is_empty() && crate::security::validate_stream_url_format(main_u).is_err() {
+                errors.push(BulkRowError {
+                    row: row_num,
+                    name: name.to_string(),
+                    error: "Invalid main_stream_url format".to_string(),
+                });
+                continue;
+            }
+        }
+        if let Some(ref sub_u) = item.sub_stream_url {
+            if !sub_u.trim().is_empty() && crate::security::validate_stream_url_format(sub_u).is_err() {
+                errors.push(BulkRowError {
+                    row: row_num,
+                    name: name.to_string(),
+                    error: "Invalid sub_stream_url format".to_string(),
+                });
+                continue;
+            }
+        }
+        if let Some(p) = item.rtsp_port {
+            if !(1..=65535).contains(&p) {
+                errors.push(BulkRowError {
+                    row: row_num,
+                    name: name.to_string(),
+                    error: "Port must be between 1 and 65535".to_string(),
+                });
+                continue;
+            }
         }
 
         // Resolve group_id if group_name is provided

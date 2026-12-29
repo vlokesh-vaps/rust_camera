@@ -50,10 +50,22 @@ async fn update_group_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateGroupRequest>,
 ) -> impl IntoResponse {
+    if let Some(ref name) = req.group_name {
+        if name.trim().is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(ApiResponse::<()>::error("Group name cannot be empty"))).into_response();
+        }
+    }
     match update_group(&state.pool, &id, &req).await {
         Ok(Some(group)) => (StatusCode::OK, Json(ApiResponse::success(group))).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, Json(ApiResponse::<()>::error("Group not found"))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::<()>::error(&e.to_string()))).into_response(),
+        Err(e) => {
+            let err_str = e.to_string();
+            if err_str.contains("UNIQUE") {
+                (StatusCode::CONFLICT, Json(ApiResponse::<()>::error("Group name already exists"))).into_response()
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::<()>::error(&err_str))).into_response()
+            }
+        }
     }
 }
 
@@ -93,6 +105,24 @@ async fn add_camera_to_group_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddCameraToGroupRequest>,
 ) -> impl IntoResponse {
+    match get_group(&state.pool, &group_id).await {
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(ApiResponse::<()>::error("Group not found"))).into_response();
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::<()>::error(&e.to_string()))).into_response();
+        }
+        Ok(Some(_)) => {}
+    }
+    match get_camera(&state.pool, &req.camera_id).await {
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(ApiResponse::<()>::error("Camera not found"))).into_response();
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::<()>::error(&e.to_string()))).into_response();
+        }
+        Ok(Some(_)) => {}
+    }
     match move_camera_to_group(&state.pool, &req.camera_id, Some(&group_id)).await {
         Ok(_) => (StatusCode::OK, Json(ApiResponse::<()>::message("Camera added to group"))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiResponse::<()>::error(&e.to_string()))).into_response(),

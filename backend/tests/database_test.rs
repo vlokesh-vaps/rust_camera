@@ -350,4 +350,16 @@ async fn test_bulk_camera_import_and_deduplication() {
     assert_eq!(result_overwrite.updated, 2);
 }
 
+#[test]
+fn test_split_sql_statements_respects_quotes() {
+    let sql = "-- Leading comment\n\
+               INSERT INTO t (a, b) VALUES ('http://x--y/z;w', 'it''s fine'); -- trailing\n\
+               SELECT 1;";
+    let stmts = rtsp_camera_backend::database::split_sql_statements(sql);
+    assert_eq!(stmts.len(), 2);
+    assert!(stmts[0].contains("http://x--y/z;w"));
+    assert!(stmts[0].contains("it''s fine"));
+    assert_eq!(stmts[1], "SELECT 1");
+}
+
 

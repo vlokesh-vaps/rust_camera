@@ -91,10 +91,20 @@ export default function CameraImportModal({ onClose, onSuccess }: CameraImportMo
           normalizedRow['streamurl'] ||
           '';
 
+        const hasSupportedScheme = (u: string) => {
+          const lower = u.toLowerCase();
+          return (
+            lower.startsWith('rtsp://') ||
+            lower.startsWith('rtsps://') ||
+            lower.startsWith('http://') ||
+            lower.startsWith('https://')
+          );
+        };
+
         // Auto-construct standard RTSP URL if only path is provided or URL is blank
         if (ip && !rtspUrl) {
           rtspUrl = `rtsp://${ip}:${port}/1/1`;
-        } else if (rtspUrl && !rtspUrl.startsWith('rtsp://') && ip) {
+        } else if (rtspUrl && !hasSupportedScheme(rtspUrl) && ip) {
           rtspUrl = `rtsp://${ip}:${port}${rtspUrl.startsWith('/') ? '' : '/'}${rtspUrl}`;
         }
 
@@ -122,9 +132,12 @@ export default function CameraImportModal({ onClose, onSuccess }: CameraImportMo
         } else if (!ip) {
           valid = false;
           error = 'Missing IP address';
-        } else if (!rtspUrl.startsWith('rtsp://')) {
+        } else if (!hasSupportedScheme(rtspUrl)) {
           valid = false;
-          error = 'Invalid RTSP URL (must start with rtsp://)';
+          error = 'Invalid URL (must start with rtsp://, rtsps://, http://, or https://)';
+        } else if (isNaN(port) || port < 1 || port > 65535) {
+          valid = false;
+          error = 'Invalid port (must be 1-65535)';
         }
 
         return {

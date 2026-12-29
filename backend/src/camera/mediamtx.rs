@@ -54,6 +54,7 @@ pub struct MediaMtxClient {
     http: Client,
     api_base: String,
     whep_base: String,
+    hls_base: String,
     whep_timeout: Duration,
 }
 
@@ -65,6 +66,10 @@ impl Default for MediaMtxClient {
 
 impl MediaMtxClient {
     pub fn new(api_addr: &str, whep_addr: &str) -> Self {
+        Self::with_hls(api_addr, whep_addr, "127.0.0.1:8888")
+    }
+
+    pub fn with_hls(api_addr: &str, whep_addr: &str, hls_addr: &str) -> Self {
         let http = Client::builder()
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(Duration::from_secs(60))
@@ -79,6 +84,7 @@ impl MediaMtxClient {
             http,
             api_base: normalize_http_base(api_addr),
             whep_base: normalize_http_base(whep_addr),
+            hls_base: normalize_http_base(hls_addr),
             whep_timeout: Duration::from_secs(12),
         }
     }
@@ -158,19 +164,29 @@ impl MediaMtxClient {
         on_demand: bool,
         close_after: &str,
     ) -> Result<()> {
+        let is_hls = is_hls_source(source_url);
         let rtsp_transport = if transport.eq_ignore_ascii_case("udp") {
             "udp"
         } else {
             "tcp"
         };
 
-        let payload = serde_json::json!({
-            "source": source_url,
-            "sourceOnDemand": on_demand,
-            "rtspTransport": rtsp_transport,
-            "sourceOnDemandStartTimeout": "10s",
-            "sourceOnDemandCloseAfter": close_after
-        });
+        let payload = if is_hls {
+            serde_json::json!({
+                "source": source_url,
+                "sourceOnDemand": on_demand,
+                "sourceOnDemandStartTimeout": "10s",
+                "sourceOnDemandCloseAfter": close_after
+            })
+        } else {
+            serde_json::json!({
+                "source": source_url,
+                "sourceOnDemand": on_demand,
+                "rtspTransport": rtsp_transport,
+                "sourceOnDemandStartTimeout": "10s",
+                "sourceOnDemandCloseAfter": close_after
+            })
+        };
 
         let add_url = format!("{}/v3/config/paths/add/{}", self.api_base, name);
         let resp = self
@@ -189,9 +205,11 @@ impl MediaMtxClient {
 
         if status == 400 || status == 409 {
             if let Ok(Some(existing)) = self.get_path_config(name).await {
+                let transport_matches = is_hls
+                    || existing.rtsp_transport.as_deref() == Some(rtsp_transport);
                 if existing.source.as_deref() == Some(source_url)
                     && existing.source_on_demand == on_demand
-                    && existing.rtsp_transport.as_deref() == Some(rtsp_transport)
+                    && transport_matches
                 {
                     debug!("MediaMTX path '{}' config unchanged; skipping PATCH to keep ingestion intact", name);
                     return Ok(());
@@ -336,7 +354,23 @@ impl MediaMtxClient {
             .body(sdp_offer.to_owned())
             .send()
             .await
-            .map_err(|e| anyhow!("MediaMTX WHEP offer failed: {}", e))?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    anyhow!(
+                        "MediaMTX WHEP timed out after {}s for path '{}' (source stream or FFmpeg transcoder not ready)",
+                        self.whep_timeout.as_secs(),
+                        path_name
+                    )
+                } else if e.is_connect() {
+                    anyhow!(
+                        "MediaMTX WHEP unreachable at {} (is MediaMTX running on port 8889?): {}",
+                        self.whep_base,
+                        e
+                    )
+                } else {
+                    anyhow!("MediaMTX WHEP offer failed for '{}': {}", whep_url, e)
+                }
+            })?;
 
         let status = resp.status().as_u16();
         let location = resp
@@ -390,6 +424,61 @@ impl MediaMtxClient {
             Err(anyhow!("WHEP DELETE failed (HTTP {})", status))
         }
     }
+
+    /// Fetch an HLS playlist (.m3u8) or segment (.m4s/.ts/.mp4) from MediaMTX's local HLS server.
+    pub async fn fetch_hls_asset(
+        &self,
+        path_name: &str,
+        asset: &str,
+        query: Option<&str>,
+    ) -> Result<(u16, String, Vec<u8>)> {
+        let clean_asset = asset.trim_start_matches('/');
+        if path_name.contains("..")
+            || path_name.contains('/')
+            || path_name.contains('\\')
+            || clean_asset.contains("..")
+            || clean_asset.contains('\\')
+        {
+            return Err(anyhow!("Invalid HLS path or asset"));
+        }
+        let mut hls_url = format!("{}/{}/{}", self.hls_base, path_name, clean_asset);
+        if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+            hls_url.push('?');
+            hls_url.push_str(q);
+        }
+
+        let resp = self
+            .http
+            .get(&hls_url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| anyhow!("MediaMTX HLS fetch failed for '{}': {}", hls_url, e))?;
+
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| {
+                if clean_asset.ends_with(".m3u8") {
+                    "application/vnd.apple.mpegurl"
+                } else if clean_asset.ends_with(".ts") {
+                    "video/mp2t"
+                } else {
+                    "video/mp4"
+                }
+            })
+            .to_string();
+        let body = resp.bytes().await.unwrap_or_default().to_vec();
+
+        Ok((status, content_type, body))
+    }
+}
+
+fn is_hls_source(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 fn normalize_http_base(addr: &str) -> String {

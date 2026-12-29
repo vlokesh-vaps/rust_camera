@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify, RwLock, Semaphore};
 use tokio::time::sleep;
@@ -166,6 +166,8 @@ pub struct CameraConnectionManager {
     encryption: Arc<EncryptionService>,
     mediamtx: Arc<MediaMtxClient>,
     workers: Arc<DashMap<String, tokio::task::JoinHandle<()>>>,
+    worker_tokens: Arc<DashMap<String, u64>>,
+    next_worker_token: Arc<AtomicU64>,
     worker_states: Arc<DashMap<String, Arc<RwLock<CameraWorkerState>>>>,
     worker_senders: Arc<DashMap<String, tokio::sync::mpsc::Sender<WorkerCommand>>>,
     stream_registry: Arc<DashMap<String, CameraRuntimeMetrics>>,
@@ -245,6 +247,8 @@ impl CameraConnectionManager {
             encryption,
             mediamtx,
             workers: Arc::new(DashMap::new()),
+            worker_tokens: Arc::new(DashMap::new()),
+            next_worker_token: Arc::new(AtomicU64::new(1)),
             worker_states: Arc::new(DashMap::new()),
             worker_senders: Arc::new(DashMap::new()),
             stream_registry: Arc::new(DashMap::new()),
@@ -541,6 +545,7 @@ impl CameraConnectionManager {
         let status_tx = self.status_tx.clone();
         let status_queue = self.status_queue.clone();
         let workers_ref = self.workers.clone();
+        let worker_tokens_ref = self.worker_tokens.clone();
         let worker_states_ref = self.worker_states.clone();
         let worker_senders_ref = self.worker_senders.clone();
         let stream_registry_ref = self.stream_registry.clone();
@@ -552,8 +557,13 @@ impl CameraConnectionManager {
         let mediamtx = self.mediamtx.clone();
         let semaphore = self.connection_semaphore.clone();
         let probe_semaphore = self.probe_semaphore.clone();
+        let token = self.next_worker_token.fetch_add(1, Ordering::Relaxed);
+        self.worker_tokens.insert(camera_id.clone(), token);
+        let start_barrier = Arc::new(Notify::new());
+        let start_barrier_worker = start_barrier.clone();
 
         let handle = tokio::spawn(async move {
+            start_barrier_worker.notified().await;
             run_camera_worker(
                 camera_id_owned.clone(),
                 main_url,
@@ -578,22 +588,36 @@ impl CameraConnectionManager {
             )
             .await;
 
-            workers_ref.remove(&camera_id_owned);
-            worker_states_ref.remove(&camera_id_owned);
-            worker_senders_ref.remove(&camera_id_owned);
+            // Only clean up maps if we are still the active worker generation for this camera
+            let is_current = worker_tokens_ref
+                .get(&camera_id_owned)
+                .map(|t| *t.value() == token)
+                .unwrap_or(false);
+            if is_current {
+                worker_tokens_ref.remove(&camera_id_owned);
+                workers_ref.remove(&camera_id_owned);
+                worker_states_ref.remove(&camera_id_owned);
+                worker_senders_ref.remove(&camera_id_owned);
+            }
             info!("Camera {} worker terminated and cleaned up", camera_id_owned);
         });
 
         self.workers.insert(camera_id.clone(), handle);
+        start_barrier.notify_one();
         info!("Started camera worker for {}", camera_id);
         Ok(())
     }
 
     /// Disconnect a specific camera
     pub async fn disconnect_camera(&self, camera_id: &str) -> Result<()> {
-        if let Some(sender) = self.worker_senders.get(camera_id) {
-            let _ = sender.send(WorkerCommand::Disconnect).await;
+        self.worker_tokens.remove(camera_id);
+        if let Some((_, sender)) = self.worker_senders.remove(camera_id) {
+            let _ = sender.try_send(WorkerCommand::Disconnect);
         }
+        if let Some((_, handle)) = self.workers.remove(camera_id) {
+            handle.abort();
+        }
+        self.worker_states.remove(camera_id);
 
         cleanup_camera_mediamtx_paths(&self.mediamtx, camera_id);
         self.clear_cached_whep_path(camera_id);
@@ -622,8 +646,9 @@ impl CameraConnectionManager {
 
     /// Remove camera and clean up all resources
     pub async fn remove_camera(&self, camera_id: &str) -> Result<()> {
+        self.worker_tokens.remove(camera_id);
         if let Some((_, sender)) = self.worker_senders.remove(camera_id) {
-            let _ = sender.send(WorkerCommand::Stop).await;
+            let _ = sender.try_send(WorkerCommand::Stop);
         }
 
         if let Some((_, handle)) = self.workers.remove(camera_id) {
@@ -718,6 +743,7 @@ impl CameraConnectionManager {
         }
 
         self.workers.clear();
+        self.worker_tokens.clear();
         self.worker_senders.clear();
         self.worker_states.clear();
         self.stream_registry.clear();
@@ -733,11 +759,13 @@ fn cleanup_camera_mediamtx_paths(mediamtx: &Arc<MediaMtxClient>, camera_id: &str
     let main_path = format!("cam_{}_main", camera_id);
     let sub_path = format!("cam_{}_sub", camera_id);
     let h264_path = format!("cam_{}_h264", camera_id);
+    let sub_h264_path = format!("cam_{}_sub_h264", camera_id);
     let mtx = mediamtx.clone();
     tokio::spawn(async move {
         let _ = mtx.remove_path(&main_path).await;
         let _ = mtx.remove_path(&sub_path).await;
         let _ = mtx.remove_path(&h264_path).await;
+        let _ = mtx.remove_path(&sub_h264_path).await;
     });
 }
 
@@ -899,12 +927,16 @@ async fn probe_rtsp_stream_details(rtsp_url: &str, transport: &str, timeout_secs
     let rtsp_transport = if transport.eq_ignore_ascii_case("udp") { "udp" } else { "tcp" };
     let socket_timeout_us = (timeout_secs.clamp(2, 6) * 1_000_000).to_string();
 
+    let lower_url = rtsp_url.trim().to_ascii_lowercase();
+    let is_hls = lower_url.starts_with("http://") || lower_url.starts_with("https://");
     let mut cmd = tokio::process::Command::new(&ffprobe_bin);
-    cmd.args([
-        "-v",
-        "error",
-        "-rtsp_transport",
-        rtsp_transport,
+    let mut args: Vec<&str> = vec!["-v", "error"];
+    if !is_hls {
+        args.extend(["-rtsp_transport", rtsp_transport, "-timeout", &socket_timeout_us]);
+    } else {
+        args.extend(["-rw_timeout", &socket_timeout_us]);
+    }
+    args.extend([
         "-select_streams",
         "v:0",
         "-show_entries",
@@ -915,12 +947,12 @@ async fn probe_rtsp_stream_details(rtsp_url: &str, transport: &str, timeout_secs
         "1000000",
         "-probesize",
         "500000",
-        "-timeout",
-        &socket_timeout_us,
         rtsp_url,
     ]);
+    cmd.args(&args);
     cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -1093,6 +1125,13 @@ async fn run_camera_worker(
                     let _ = mediamtx.remove_path(&sub_path).await;
                     let _ = mediamtx.remove_path(&h264_path).await;
                     let _ = mediamtx.remove_path(&sub_h264_path).await;
+                    status_queue.enqueue(&camera_id, "disconnected", "stopped", None, 0);
+                    let _ = status_tx.send(StatusEvent {
+                        camera_id: camera_id.clone(),
+                        connection_status: ConnectionStatus::Disconnected,
+                        stream_status: StreamStatus::Stopped,
+                        error: None,
+                    });
                     break 'worker_loop;
                 }
                 WorkerCommand::UpdateConfig => {
@@ -1211,6 +1250,23 @@ async fn run_camera_worker(
                                 return;
                             }
                             Some(WorkerCommand::UpdateConfig) => {
+                                if let Ok(Some(cam)) = get_camera(&pool, &camera_id).await {
+                                    if cam.enabled == 0 {
+                                        let _ = mediamtx.remove_path(&main_path).await;
+                                        let _ = mediamtx.remove_path(&sub_path).await;
+                                        let _ = mediamtx.remove_path(&h264_path).await;
+                                        let _ = mediamtx.remove_path(&sub_h264_path).await;
+                                        status_queue.enqueue(&camera_id, "disabled", "stopped", None, 0);
+                                        return;
+                                    }
+                                    let (new_main, new_sub) = resolve_camera_urls(&cam, &encryption);
+                                    main_stream_url = new_main;
+                                    sub_stream_url = new_sub;
+                                    transport = cam.transport_protocol;
+                                }
+                                if let Ok(new_settings) = load_or_default_settings(&pool, &camera_id).await {
+                                    settings = new_settings;
+                                }
                                 force_path_update = true;
                                 continue 'worker_loop;
                             }
@@ -1749,9 +1805,15 @@ async fn register_camera_streams(
     force_update: bool,
 ) -> Result<()> {
     let url_obj = url::Url::parse(main_url)
-        .map_err(|e| anyhow::anyhow!("Invalid RTSP URL: {}", e))?;
-    let host = url_obj.host_str().ok_or_else(|| anyhow::anyhow!("No host in RTSP URL"))?;
-    let port = url_obj.port().unwrap_or(554);
+        .map_err(|e| anyhow::anyhow!("Invalid stream URL: {}", e))?;
+    let host = url_obj.host_str().ok_or_else(|| anyhow::anyhow!("No host in stream URL"))?;
+    let default_port = match url_obj.scheme().to_ascii_lowercase().as_str() {
+        "https" => 443,
+        "http" => 80,
+        "rtsps" => 322,
+        _ => 554,
+    };
+    let port = url_obj.port().unwrap_or(default_port);
     let probe_timeout = timeout_secs.clamp(1, 3);
 
     let connect_future = tokio::net::TcpStream::connect(format!("{}:{}", host, port));
@@ -1886,19 +1948,163 @@ pub async fn test_rtsp_connection(req: &TestConnectionRequest, _encryption: &Enc
             };
         }
     };
-    let port = url_obj.port().unwrap_or(554);
+    let scheme = url_obj.scheme().to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => 554,
+    };
+    let port = url_obj.port().unwrap_or(default_port);
     let timeout = req.timeout.unwrap_or(10);
 
     let start = Instant::now();
+
+    if scheme == "http" || scheme == "https" {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut http_req = client.get(&url);
+        if let (Some(u), Some(p)) = (&req.username, &req.password) {
+            if !u.is_empty() {
+                http_req = http_req.basic_auth(u, Some(p));
+            }
+        }
+        return match http_req.send().await {
+            Ok(resp) => {
+                let latency = start.elapsed().as_millis() as u64;
+                let status = resp.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                    return TestConnectionResult {
+                        success: false,
+                        latency_ms: Some(latency),
+                        error: Some(format!("HLS authentication failed (HTTP {})", status.as_u16())),
+                        stream_info: Some(StreamTestInfo {
+                            codec: None,
+                            resolution: None,
+                            frame_rate: None,
+                            authenticated: false,
+                        }),
+                    };
+                }
+                if !status.is_success() {
+                    return TestConnectionResult {
+                        success: false,
+                        latency_ms: Some(latency),
+                        error: Some(format!("HLS endpoint returned HTTP {}", status.as_u16())),
+                        stream_info: None,
+                    };
+                }
+                let body = resp.text().await.unwrap_or_default();
+                if !body.contains("#EXTM3U") {
+                    return TestConnectionResult {
+                        success: false,
+                        latency_ms: Some(latency),
+                        error: Some("URL responded with HTTP 200 but did not return an #EXTM3U HLS playlist".to_string()),
+                        stream_info: None,
+                    };
+                }
+                let probed = probe_rtsp_stream_details(&url, "tcp", timeout.clamp(2, 5)).await;
+                TestConnectionResult {
+                    success: true,
+                    latency_ms: Some(latency),
+                    error: None,
+                    stream_info: Some(StreamTestInfo {
+                        codec: probed.as_ref().map(|p| p.codec.clone()),
+                        resolution: probed.as_ref().map(|p| p.resolution.clone()),
+                        frame_rate: probed.as_ref().and_then(|p| if p.fps > 0.0 { Some(p.fps) } else { None }),
+                        authenticated: req.username.is_some(),
+                    }),
+                }
+            }
+            Err(e) => TestConnectionResult {
+                success: false,
+                latency_ms: None,
+                error: Some(format!("HLS connection failed: {}", e)),
+                stream_info: None,
+            },
+        };
+    }
 
     match tokio::time::timeout(
         Duration::from_secs(timeout),
         tokio::net::TcpStream::connect(format!("{}:{}", host, port))
     ).await {
-        Ok(Ok(_)) => {
+        Ok(Ok(mut stream)) => {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let latency = start.elapsed().as_millis() as u64;
+
+            // Send lightweight RTSP DESCRIBE to detect 401/403 credential failures
+            let rtsp_path = if url_obj.path().is_empty() { "/" } else { url_obj.path() };
+            let query_part = url_obj.query().map(|q| format!("?{}", q)).unwrap_or_default();
+            let auth_header = match (&req.username, &req.password) {
+                (Some(u), Some(p)) if !u.is_empty() => {
+                    use base64::{engine::general_purpose::STANDARD, Engine};
+                    format!("Authorization: Basic {}\r\n", STANDARD.encode(format!("{}:{}", u, p)))
+                }
+                _ => String::new(),
+            };
+            let describe_req = format!(
+                "DESCRIBE rtsp://{}:{}{}{} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n{}\r\n",
+                host, port, rtsp_path, query_part, auth_header
+            );
+            let mut rtsp_authenticated = req.username.is_some();
+            let mut digest_challenge = false;
+            if stream.write_all(describe_req.as_bytes()).await.is_ok() {
+                let mut buf = [0u8; 1024];
+                if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(1200), stream.read(&mut buf)).await {
+                    let resp_str = String::from_utf8_lossy(&buf[..n]);
+                    if resp_str.starts_with("RTSP/1.") && (resp_str.contains(" 401 ") || resp_str.contains(" 403 ")) {
+                        if resp_str.to_ascii_lowercase().contains("www-authenticate: digest") {
+                            // Server requires RTSP Digest auth; verify via ffprobe which supports Digest natively
+                            digest_challenge = true;
+                        } else {
+                            return TestConnectionResult {
+                                success: false,
+                                latency_ms: Some(latency),
+                                error: Some("RTSP authentication failed (401/403 Unauthorized)".to_string()),
+                                stream_info: Some(StreamTestInfo {
+                                    codec: None,
+                                    resolution: None,
+                                    frame_rate: None,
+                                    authenticated: false,
+                                }),
+                            };
+                        }
+                    } else if resp_str.starts_with("RTSP/1.") && resp_str.contains(" 200 ") {
+                        rtsp_authenticated = true;
+                    }
+                }
+            }
+
             let transport = req.transport.as_deref().unwrap_or("tcp");
             let probed = probe_rtsp_stream_details(&url, transport, timeout.clamp(2, 5)).await;
+            if digest_challenge && probed.is_none() {
+                let ffprobe_available = resolve_ffprobe_binary().exists()
+                    || std::process::Command::new("ffprobe")
+                        .arg("-version")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok();
+                let err_msg = if ffprobe_available {
+                    "RTSP Digest authentication failed (401 Unauthorized)".to_string()
+                } else {
+                    "Server requires RTSP Digest authentication; install ffprobe to verify Digest credentials".to_string()
+                };
+                return TestConnectionResult {
+                    success: false,
+                    latency_ms: Some(latency),
+                    error: Some(err_msg),
+                    stream_info: Some(StreamTestInfo {
+                        codec: None,
+                        resolution: None,
+                        frame_rate: None,
+                        authenticated: false,
+                    }),
+                };
+            }
             TestConnectionResult {
                 success: true,
                 latency_ms: Some(latency),
@@ -1907,7 +2113,7 @@ pub async fn test_rtsp_connection(req: &TestConnectionRequest, _encryption: &Enc
                     codec: probed.as_ref().map(|p| p.codec.clone()),
                     resolution: probed.as_ref().map(|p| p.resolution.clone()),
                     frame_rate: probed.as_ref().and_then(|p| if p.fps > 0.0 { Some(p.fps) } else { None }),
-                    authenticated: req.username.is_some(),
+                    authenticated: rtsp_authenticated,
                 }),
             }
         }
@@ -1950,6 +2156,10 @@ mod tests {
             location: None,
             description: None,
             enabled: 1,
+            nvr_id: None,
+            nvr_vendor: None,
+            nvr_model: None,
+            channel_number: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

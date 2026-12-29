@@ -5,6 +5,7 @@ import { Toaster } from 'react-hot-toast';
 import Layout from './components/Layout';
 import DashboardPage from './pages/DashboardPage';
 import CamerasPage from './pages/CamerasPage';
+import NvrsPage from './pages/NvrsPage';
 import GroupsPage from './pages/GroupsPage';
 import SettingsPage from './pages/SettingsPage';
 import { useWebSocket } from './services/websocket';
@@ -87,8 +88,23 @@ function WsListener() {
       case 'SystemResources':
         setResources(msg.payload);
         break;
+      case 'CameraAdded':
+        queryClient.invalidateQueries({ queryKey: ['cameras'] });
+        queryClient.invalidateQueries({ queryKey: ['dashboard-stats'] });
+        break;
       case 'CameraRemoved':
         removeCamera(msg.payload.camera_id);
+        queryClient.invalidateQueries({ queryKey: ['cameras'] });
+        queryClient.invalidateQueries({ queryKey: ['dashboard-stats'] });
+        break;
+      case 'NvrAdded':
+      case 'NvrRemoved':
+      case 'NvrStatusUpdate':
+        queryClient.invalidateQueries({ queryKey: ['nvrs'] });
+        queryClient.invalidateQueries({ queryKey: ['cameras'] });
+        break;
+      case 'ChannelStatusUpdate':
+        queryClient.invalidateQueries({ queryKey: ['nvr-channels', msg.payload.nvr_id] });
         break;
     }
   });
@@ -117,6 +133,7 @@ export default function App() {
               <Route index element={<Navigate to="/dashboard" replace />} />
               <Route path="dashboard" element={<DashboardPage />} />
               <Route path="cameras" element={<CamerasPage />} />
+              <Route path="nvrs" element={<NvrsPage />} />
               <Route path="groups" element={<GroupsPage />} />
               <Route path="live" element={null} />
               <Route path="settings" element={<SettingsPage />} />

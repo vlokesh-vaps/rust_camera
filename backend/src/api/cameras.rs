@@ -53,6 +53,10 @@ async fn list_cameras_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
                         location: r.location,
                         description: r.description,
                         enabled: r.enabled != 0,
+                        nvr_id: r.nvr_id,
+                        nvr_vendor: r.nvr_vendor,
+                        nvr_model: r.nvr_model,
+                        channel_number: r.channel_number,
                         status,
                         created_at: r.created_at,
                         updated_at: r.updated_at,
@@ -107,6 +111,41 @@ async fn create_camera_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCameraRequest>,
 ) -> impl IntoResponse {
+    if req.name.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<()>::error("Camera name cannot be empty"))).into_response();
+    }
+    if req.ip_address.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<()>::error("IP address cannot be empty"))).into_response();
+    }
+    if let Some(port) = req.rtsp_port {
+        if !(1..=65535).contains(&port) {
+            return (StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error("Port must be between 1 and 65535"))).into_response();
+        }
+    }
+    if let Err(e) = crate::security::validate_stream_url_format(&req.rtsp_url) {
+        return (StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<()>::error(&e.to_string()))).into_response();
+    }
+    if let Some(ref main_u) = req.main_stream_url {
+        if !main_u.trim().is_empty() {
+            if let Err(e) = crate::security::validate_stream_url_format(main_u) {
+                return (StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::<()>::error(&format!("Invalid main_stream_url: {}", e)))).into_response();
+            }
+        }
+    }
+    if let Some(ref sub_u) = req.sub_stream_url {
+        if !sub_u.trim().is_empty() {
+            if let Err(e) = crate::security::validate_stream_url_format(sub_u) {
+                return (StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::<()>::error(&format!("Invalid sub_stream_url: {}", e)))).into_response();
+            }
+        }
+    }
+
     let password_encrypted = if let Some(ref pwd) = req.password {
         if !pwd.is_empty() {
             match state.encryption.encrypt(pwd) {
@@ -122,11 +161,6 @@ async fn create_camera_handler(
     } else {
         None
     };
-
-    if url::Url::parse(&req.rtsp_url).is_err() {
-        return (StatusCode::BAD_REQUEST,
-            Json(ApiResponse::<()>::error("Invalid RTSP URL format"))).into_response();
-    }
 
     match create_camera(&state.pool, &req, password_encrypted).await {
         Ok(cam) => {
@@ -179,6 +213,47 @@ async fn update_camera_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateCameraRequest>,
 ) -> impl IntoResponse {
+    if let Some(ref name) = req.name {
+        if name.trim().is_empty() {
+            return (StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error("Camera name cannot be empty"))).into_response();
+        }
+    }
+    if let Some(ref ip) = req.ip_address {
+        if ip.trim().is_empty() {
+            return (StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error("IP address cannot be empty"))).into_response();
+        }
+    }
+    if let Some(port) = req.rtsp_port {
+        if !(1..=65535).contains(&port) {
+            return (StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error("Port must be between 1 and 65535"))).into_response();
+        }
+    }
+    if let Some(ref rtsp_url) = req.rtsp_url {
+        if let Err(e) = crate::security::validate_stream_url_format(rtsp_url) {
+            return (StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error(&e.to_string()))).into_response();
+        }
+    }
+    if let Some(ref main_u) = req.main_stream_url {
+        if !main_u.trim().is_empty() {
+            if let Err(e) = crate::security::validate_stream_url_format(main_u) {
+                return (StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::<()>::error(&format!("Invalid main_stream_url: {}", e)))).into_response();
+            }
+        }
+    }
+    if let Some(ref sub_u) = req.sub_stream_url {
+        if !sub_u.trim().is_empty() {
+            if let Err(e) = crate::security::validate_stream_url_format(sub_u) {
+                return (StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::<()>::error(&format!("Invalid sub_stream_url: {}", e)))).into_response();
+            }
+        }
+    }
+
     let password_encrypted = if let Some(ref pwd) = req.password {
         if !pwd.is_empty() {
             match state.encryption.encrypt(pwd) {

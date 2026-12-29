@@ -69,6 +69,9 @@ A high-performance, production-grade **Video Management System (VMS)** and **RTS
    - Supports importing camera fleets from `.xlsx` or `.csv` using the bundled template ([sample_camera_list.xlsx](frontend/public/sample_camera_list.xlsx) / [sample_camera_list.csv](frontend/public/sample_camera_list.csv)) via `POST /api/cameras/bulk`.
 8. **Windows Job-Object Process Safety**
    - `MediaMtxSupervisor` runs `bin/mediamtx.exe` hidden (`CREATE_NO_WINDOW`), writes logs to `logs/mediamtx.log`, prepends `bin/` to `PATH` for `ffmpeg.exe`, and binds the child process to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so `mediamtx.exe` never leaks on exit or crash.
+9. **Multi-Vendor NVR Integration & HLS Playback ([nvr/mod.rs](backend/src/nvr/mod.rs), [nvrs.rs](backend/src/api/nvrs.rs), [NvrsPage.tsx](frontend/src/pages/NvrsPage.tsx), [HlsPlayer.tsx](frontend/src/components/HlsPlayer.tsx))**
+   - Built-in vendor adapters for **Panasonic**, **Hikvision**, **CP Plus**, **Generic RTSP**, and **HLS** (`backend/src/nvr/adapters/`), supporting templated main/substream channel discovery, bulk NVR import, and duplicate channel detection.
+   - NVR channels link directly to `cameras` (`003_nvr_integration.sql`), so Live View, MediaMTX workers, and native D3D11 playback handle standalone IP cameras and NVR channels uniformly, with HLS playback routed through `HlsPlayer.tsx` and `/api/streams/:id/hls/*asset`.
 
 ---
 
@@ -157,8 +160,10 @@ Built on **SQLite** with `PRAGMA journal_mode=WAL;`, `PRAGMA synchronous=NORMAL;
 | `cameras` | Registered RTSP cameras, IP/port, AES-256-GCM encrypted passwords, main/sub URLs |
 | `camera_status` | Live connection & streaming state, reconnect counts, and last error |
 | `camera_settings` | Per-camera timeouts, retry limits, backoff base, and codec preferences |
+| `nvrs` | Registered multi-vendor NVRs, credentials, and RTSP URL templates |
+| `nvr_channels` | Discovered NVR channels linked to `cameras` |
 | `grid_layouts` | Persisted VMS wall grid size (`1`–`128`) and slot assignments |
-| `_schema_migrations` | Applied migration tracking (`001_initial`, `002_ensure_schema`) |
+| `_schema_migrations` | Applied migration tracking (`001_initial`, `002_ensure_schema`, `003_nvr_integration`) |
 
 ---
 
@@ -179,7 +184,8 @@ camera_app/
 │   ├── Cargo.toml                     # Backend dependencies (Axum, SQLx, Reqwest, RustEmbed)
 │   ├── migrations/
 │   │   ├── 001_initial.sql            # Core schema & default group/layout
-│   │   └── 002_ensure_schema.sql      # Idempotent schema assurance
+│   │   ├── 002_ensure_schema.sql      # Idempotent schema assurance
+│   │   └── 003_nvr_integration.sql    # Multi-vendor NVRs & NVR channels schema
 │   ├── src/
 │   │   ├── lib.rs                     # Shared AppState & exports
 │   │   ├── main.rs                    # Standalone headless server entry point
@@ -187,11 +193,18 @@ camera_app/
 │   │   ├── api/
 │   │   │   ├── mod.rs                 # Route module registry
 │   │   │   ├── cameras.rs             # Camera CRUD, test-url, connect/disconnect
+│   │   │   ├── nvrs.rs                # NVR & channel CRUD, discovery, bulk import
 │   │   │   ├── groups.rs              # Group CRUD & camera assignment
-│   │   │   ├── streams.rs             # WebRTC WHEP proxy, stream status, MJPEG fallback
+│   │   │   ├── streams.rs             # WebRTC WHEP proxy, HLS proxy, MJPEG fallback
 │   │   │   ├── layouts.rs             # Persistent default grid layout API
 │   │   │   ├── dashboard.rs           # Fleet summary statistics
 │   │   │   └── system.rs              # Health & lightweight CPU/RAM/network metrics
+│   │   ├── nvr/
+│   │   │   ├── mod.rs                 # NVR module exports
+│   │   │   ├── manager.rs             # NVR lifecycle, discovery & channel sync
+│   │   │   ├── models.rs              # NVR, vendor, profile & channel DTOs
+│   │   │   ├── traits.rs              # NvrAdapter trait & RTSP template renderer
+│   │   │   └── adapters/              # Vendor adapters (panasonic, hikvision, cpplus, generic_rtsp, hls)
 │   │   ├── camera/
 │   │   │   ├── mod.rs                 # 300-camera worker manager, bulk poller, batch writer
 │   │   │   └── mediamtx.rs            # Pooled MediaMTX HTTP client & Job-Object supervisor
@@ -219,12 +232,14 @@ camera_app/
 │       ├── components/
 │       │   ├── Layout.tsx             # Collapsible sidebar, status bar & navigation
 │       │   ├── WebRtcPlayer.tsx       # WHEP WebRTC player, stall watchdog & auto-recovery
+│       │   ├── HlsPlayer.tsx          # HLS stream player for HLS-backed feeds
 │       │   ├── CameraFormModal.tsx    # Add/Edit camera & live URL connection tester
 │       │   ├── CameraImportModal.tsx  # Bulk Excel (.xlsx) / CSV camera importer
 │       │   └── StatusBadge.tsx        # Connection/stream status pills
 │       ├── pages/
 │       │   ├── DashboardPage.tsx      # Fleet overview, group quick-launch & system usage
 │       │   ├── CamerasPage.tsx        # Camera fleet table, test, connect/disconnect
+│       │   ├── NvrsPage.tsx           # Multi-vendor NVR setup, channel discovery & import
 │       │   ├── GroupsPage.tsx         # Group management & assignment
 │       │   ├── LiveViewPage.tsx       # 1–128 video matrix, 4×4 paging, drag-drop, zoom
 │       │   └── SettingsPage.tsx       # System health & connection defaults
@@ -275,6 +290,7 @@ cargo check -p rtsp_vms_desktop
 - **Credential Encryption at Rest**: Camera passwords are encrypted using **AES-256-GCM** (random 12-byte nonce per encryption) before writing to SQLite. Set `CAMERA_ENCRYPTION_KEY` in `.env` for production deployments.
 - **Zero Password Exposure**: Passwords are never serialized in REST or WebSocket responses (`has_password: bool` only).
 - **RTSP Stream Isolation**: Camera RTSP credentials stay server-side inside the Rust/MediaMTX pipeline; the browser receives only WebRTC (WHEP) media tracks.
+- **Optional API Token Auth**: Set `VMS_API_TOKEN` in `.env` to require bearer/header authentication on NVR and channel management endpoints (`/api/nvrs/*`, `/api/channels/*`).
 
 ---
 
@@ -304,7 +320,26 @@ cargo check -p rtsp_vms_desktop
 | `PATCH` | `/api/streams/:id/whep/:session` | WebRTC WHEP trickle-ICE candidate update |
 | `DELETE` | `/api/streams/:id/whep/:session` | Tear down WebRTC WHEP viewing session |
 | `GET` | `/api/streams/:id/live` | Multipart MJPEG fallback stream (`ffmpeg` via `:8554` loopback) |
+| `GET` | `/api/streams/:id/hls/*asset` | HLS playlist and segment proxy |
 | `GET` | `/api/streams/:id/snapshot` | Deprecated (`410 Gone` — use WebRTC live feed) |
+| `GET` | `/api/nvrs` | List registered NVRs |
+| `POST` | `/api/nvrs` | Register a new NVR |
+| `GET` | `/api/nvrs/profiles` | List built-in vendor NVR profiles |
+| `POST` | `/api/nvrs/import` | Bulk import NVRs |
+| `POST` | `/api/nvrs/test-config` | Test NVR connection/template before saving |
+| `GET` | `/api/nvrs/:id` | Get NVR details |
+| `PUT` | `/api/nvrs/:id` | Update NVR configuration |
+| `DELETE` | `/api/nvrs/:id` | Delete NVR and its linked channels |
+| `POST` | `/api/nvrs/:id/test` | Test stored NVR connection |
+| `POST` | `/api/nvrs/:id/discover-channels` | Discover and sync NVR channels |
+| `GET` | `/api/nvrs/:id/channels` | List channels for an NVR |
+| `POST` | `/api/nvrs/:id/channels` | Add a channel to an NVR |
+| `GET` | `/api/channels/duplicates` | Detect duplicate channel/stream URLs |
+| `PUT` | `/api/channels/:id` | Update an NVR channel |
+| `DELETE` | `/api/channels/:id` | Delete an NVR channel |
+| `POST` | `/api/channels/:id/test` | Test an NVR channel connection |
+| `POST` | `/api/channels/:id/connect` | Connect an NVR channel worker |
+| `POST` | `/api/channels/:id/disconnect` | Disconnect an NVR channel worker |
 | `GET` | `/api/layouts/default` | Load persisted default grid size & slot positions |
 | `PUT` | `/api/layouts/default` | Save default grid size & slot positions |
 | `GET` | `/api/groups` | List all camera groups |
@@ -315,4 +350,4 @@ cargo check -p rtsp_vms_desktop
 | `POST` | `/api/groups/:id/cameras` | Assign camera to group |
 | `GET` | `/api/system/health` | Backend & database health check |
 | `GET` | `/api/system/resources` | CPU, RAM, network I/O, and active stream counts |
-| `WS` | `/ws` | Real-time push (`CameraStatusUpdate`, `DashboardStats`, `SystemResources`, `CameraAdded`, `CameraRemoved`, `StreamStarted`, `StreamStopped`) |
+| `WS` | `/ws` | Real-time push (`CameraStatusUpdate`, `DashboardStats`, `SystemResources`, `CameraAdded`, `CameraRemoved`, `StreamStarted`, `StreamStopped`, `NvrStatusUpdate`, `NvrAdded`, `NvrRemoved`, `ChannelStatusUpdate`) |

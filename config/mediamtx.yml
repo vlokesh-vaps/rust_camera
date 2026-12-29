@@ -20,8 +20,16 @@ webrtcIPsFromInterfaces: true
 webrtcHandshakeTimeout: 10s
 webrtcAllowOrigins: ["*"]
 
+# HLS Server (local-only, proxied via Axum /api/streams/:id/hls)
+hls: true
+hlsAddress: 127.0.0.1:8888
+hlsVariant: lowLatency
+hlsSegmentCount: 7
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+hlsAlwaysRemux: false
+
 # Disable unused protocols to conserve memory and file descriptors
-hls: false
 rtmp: false
 srt: false
 

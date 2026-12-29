@@ -17,6 +17,7 @@ use crate::{
     api, config, database, monitoring, websocket,
     camera::{CameraConnectionManager, MediaMtxSupervisor},
     database::models::WsMessage,
+    nvr::NvrManager,
     security::EncryptionService,
     AppState,
 };
@@ -126,9 +127,17 @@ pub async fn start_backend_server(opts: ServerOptions) -> anyhow::Result<Running
         }
     });
 
+    let nvr_manager = Arc::new(NvrManager::new(
+        pool.clone(),
+        encryption.clone(),
+        camera_manager.clone(),
+        ws_tx.clone(),
+    ));
+
     let state = Arc::new(AppState {
         pool: pool.clone(),
         camera_manager: camera_manager.clone(),
+        nvr_manager: nvr_manager.clone(),
         encryption: encryption.clone(),
         ws_tx: ws_tx.clone(),
         start_time: Instant::now(),
@@ -151,6 +160,8 @@ pub async fn start_backend_server(opts: ServerOptions) -> anyhow::Result<Running
 
     let mut app = Router::new()
         .nest("/api/cameras", api::camera_routes())
+        .nest("/api/nvrs", api::nvr_routes())
+        .nest("/api/channels", api::channel_routes())
         .nest("/api/groups", api::group_routes())
         .nest("/api/streams", api::stream_routes())
         .nest("/api/dashboard", api::dashboard_routes())

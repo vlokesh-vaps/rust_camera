@@ -19,6 +19,16 @@ import type {
   GridSize,
   BulkImportRequest,
   BulkImportResult,
+  NvrDevice,
+  NvrProfile,
+  CreateNvrRequest,
+  UpdateNvrRequest,
+  TestNvrConfigRequest,
+  NvrTestResult,
+  NvrChannel,
+  CreateChannelRequest,
+  UpdateChannelRequest,
+  DuplicateStreamGroup,
 } from '../types';
 
 const api = axios.create({
@@ -175,6 +185,9 @@ export const streamApi = {
     if (!data.data) throw new Error('Failed to load stream diagnostics');
     return data.data;
   },
+
+  hlsUrl: (cameraId: string, profile: 'main' | 'sub' = 'sub'): string =>
+    `/api/streams/${cameraId}/hls/index.m3u8?stream=${profile}`,
 };
 
 // =================== Dashboard API ===================
@@ -225,6 +238,107 @@ export const layoutApi = {
     });
     if (!data.data) throw new Error('Failed to save grid layout');
     return data.data;
+  },
+};
+
+// =================== NVR & Channel API ===================
+
+export const nvrApi = {
+  listProfiles: async (): Promise<NvrProfile[]> => {
+    const { data } = await api.get<ApiResponse<NvrProfile[]>>('/nvrs/profiles');
+    return data.data ?? [];
+  },
+
+  list: async (): Promise<NvrDevice[]> => {
+    const { data } = await api.get<ApiResponse<NvrDevice[]>>('/nvrs');
+    return data.data ?? [];
+  },
+
+  get: async (id: string): Promise<NvrDevice> => {
+    const { data } = await api.get<ApiResponse<NvrDevice>>(`/nvrs/${id}`);
+    if (!data.data) throw new Error('NVR not found');
+    return data.data;
+  },
+
+  create: async (req: CreateNvrRequest): Promise<NvrDevice> => {
+    const { data } = await api.post<ApiResponse<NvrDevice>>('/nvrs', req);
+    if (!data.data) throw new Error('Failed to create NVR');
+    return data.data;
+  },
+
+  update: async (id: string, req: UpdateNvrRequest): Promise<NvrDevice> => {
+    const { data } = await api.put<ApiResponse<NvrDevice>>(`/nvrs/${id}`, req);
+    if (!data.data) throw new Error('Failed to update NVR');
+    return data.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await api.delete(`/nvrs/${id}`);
+  },
+
+  testConfig: async (req: TestNvrConfigRequest): Promise<NvrTestResult> => {
+    const { data } = await api.post<ApiResponse<NvrTestResult>>('/nvrs/test-config', req);
+    if (!data.data) throw new Error('NVR connectivity test failed');
+    return data.data;
+  },
+
+  test: async (id: string): Promise<NvrTestResult> => {
+    const { data } = await api.post<ApiResponse<NvrTestResult>>(`/nvrs/${id}/test`);
+    if (!data.data) throw new Error('NVR test failed');
+    return data.data;
+  },
+
+  discoverChannels: async (
+    id: string,
+    opts?: { channel_count?: number; channel_start_index?: number; group_id?: string }
+  ): Promise<NvrChannel[]> => {
+    const { data } = await api.post<ApiResponse<NvrChannel[]>>(
+      `/nvrs/${id}/discover-channels`,
+      opts ?? {}
+    );
+    return data.data ?? [];
+  },
+
+  listChannels: async (id: string): Promise<NvrChannel[]> => {
+    const { data } = await api.get<ApiResponse<NvrChannel[]>>(`/nvrs/${id}/channels`);
+    return data.data ?? [];
+  },
+
+  createChannel: async (nvrId: string, req: CreateChannelRequest): Promise<NvrChannel> => {
+    const { data } = await api.post<ApiResponse<NvrChannel>>(`/nvrs/${nvrId}/channels`, req);
+    if (!data.data) throw new Error('Failed to create channel');
+    return data.data;
+  },
+};
+
+export const channelApi = {
+  update: async (id: string, req: UpdateChannelRequest): Promise<NvrChannel> => {
+    const { data } = await api.put<ApiResponse<NvrChannel>>(`/channels/${id}`, req);
+    if (!data.data) throw new Error('Failed to update channel');
+    return data.data;
+  },
+
+  delete: async (id: string): Promise<void> => {
+    await api.delete(`/channels/${id}`);
+  },
+
+  test: async (id: string): Promise<TestConnectionResult> => {
+    const { data } = await api.post<ApiResponse<TestConnectionResult>>(`/channels/${id}/test`);
+    if (!data.data) throw new Error('Channel test failed');
+    return data.data;
+  },
+
+  connect: async (id: string): Promise<void> => {
+    await api.post(`/channels/${id}/connect`);
+  },
+
+  disconnect: async (id: string): Promise<void> => {
+    await api.post(`/channels/${id}/disconnect`);
+  },
+
+  findDuplicates: async (): Promise<DuplicateStreamGroup[]> => {
+    const { data } = await api.get<ApiResponse<DuplicateStreamGroup[]>>('/channels/duplicates');
+    return data.data ?? [];
   },
 };
 
