@@ -100,6 +100,9 @@ if not exist "%BACKEND_EXE%" (
         goto REBUILD_WEB
     )
 )
+if exist "config\mediamtx.yml" (
+    if exist "target\release\config" copy /Y "config\mediamtx.yml" "target\release\config\mediamtx.yml" >nul
+)
 echo.
 echo Starting RTSP VMS backend server on http://127.0.0.1:8080 ...
 echo Keep this window open while using the application. Press Ctrl+C to stop.

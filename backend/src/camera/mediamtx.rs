@@ -346,6 +346,7 @@ impl MediaMtxClient {
     /// WebRTC WHEP negotiation: forwards browser SDP offer to MediaMTX
     pub async fn whep_offer(&self, path_name: &str, sdp_offer: &str) -> Result<WhepAnswer> {
         let whep_url = format!("{}/{}/whep", self.whep_base, path_name);
+        let started = std::time::Instant::now();
         let resp = self
             .http
             .post(&whep_url)
@@ -355,17 +356,26 @@ impl MediaMtxClient {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                let elapsed = started.elapsed().as_secs_f32();
+                if e.is_connect() {
                     anyhow!(
-                        "MediaMTX WHEP timed out after {}s for path '{}' (source stream or FFmpeg transcoder not ready)",
+                        "MediaMTX WHEP unreachable at {} after {:.1}s (is MediaMTX running on port 8889? Check logs/mediamtx.log): {}",
+                        self.whep_base,
+                        elapsed,
+                        e
+                    )
+                } else if e.is_timeout() && elapsed < 3.0 {
+                    anyhow!(
+                        "MediaMTX WHEP connect timed out at {} after {:.1}s (is MediaMTX running on port 8889? Check logs/mediamtx.log)",
+                        self.whep_base,
+                        elapsed
+                    )
+                } else if e.is_timeout() {
+                    anyhow!(
+                        "MediaMTX WHEP timed out after {:.1}s (limit {}s) for path '{}' (source stream or FFmpeg transcoder not ready)",
+                        elapsed,
                         self.whep_timeout.as_secs(),
                         path_name
-                    )
-                } else if e.is_connect() {
-                    anyhow!(
-                        "MediaMTX WHEP unreachable at {} (is MediaMTX running on port 8889?): {}",
-                        self.whep_base,
-                        e
                     )
                 } else {
                     anyhow!("MediaMTX WHEP offer failed for '{}': {}", whep_url, e)
